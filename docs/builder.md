@@ -443,6 +443,12 @@ never counted. Failed claims control three rules. Each rule is limited by
 merge suspension and replace rejection (step 3 of [the builder loop](#the-builder-loop)),
 and batch halving for deltas (step 5).
 
+To find the failed claims for the first two rules, the builder reads every claim of the
+last 24 hours, with many reads in flight at once. It does this only when a rule can
+apply: when a replace is first in line, or when a merge trigger is true. When no merge is
+due, a build with nothing to do reads no claims, and a delta reads only the claims of
+epoch N + 1, which batch halving uses.
+
 ## The version rule
 
 The highest version wins, in whatever order the transactions are applied. Every operation

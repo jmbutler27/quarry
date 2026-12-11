@@ -42,7 +42,7 @@ use serde::Serialize;
 use serde_json::{json, Map, Value};
 
 use crate::build::claims::{
-   claim_listed, list_epoch_claims, list_failed_claims, ClaimContext, ClaimKind, ClaimOutcome, ClaimTarget, ListedClaim,
+   claim_listed, list_epoch_claims, ClaimContext, ClaimKind, ClaimOutcome, ClaimTarget, FailedClaims, ListedClaim,
 };
 use crate::build::delta::{
    check_commit_record, plan_delta, read_synonym_set, resolve_synonyms, write_delta, DeltaContent, DeltaCounts, DeltaInputs, ParentEpoch,
@@ -897,43 +897,35 @@ impl Builder {
       let (future_dated, pending): (Vec<PendingCommit>, Vec<PendingCommit>) =
          listed.into_iter().partition(|commit| is_future_dated(&commit.name, commit.last_modified, &settings));
       let merge = snapshot.as_ref().map(get_merge_report).unwrap_or_default();
-      let failed = list_failed_claims(self.durable.as_ref(), index_id, self.clock.now(), Some(epoch)).await?;
+      let is_merge_due = merge.triggered;
+      let first = pending.first();
+      let failed = FailedClaims::new(self.durable.as_ref(), index_id, self.clock.now(), epoch);
       let limit = settings.merge_failure_limit;
-      let count_failed = |is_counted: &dyn Fn(&ListedClaim) -> bool| failed.iter().filter(|claim| is_counted(claim)).count() as f64;
       let merge_job = match &snapshot {
-         Some(snapshot) if merge.triggered => {
+         Some(snapshot) if is_merge_due => {
             get_merge_job_status(self.durable.as_ref(), index_id, snapshot.epoch, &settings, self.clock.now()).await?
          }
          _ => MergeJobStatus::NotStarted,
       };
 
       // A merge job whose task keeps failing suspends merges as failed merge claims do.
-      let is_merge_suspended = count_failed(&|claim| claim.body.kind == ClaimKind::Merge) >= limit || merge_job == MergeJobStatus::Rejected;
+      let is_merge_suspended = is_merge_due
+         && (merge_job == MergeJobStatus::Rejected || failed.count(|claim| claim.body.kind == ClaimKind::Merge).await? >= limit);
       let is_merge_job_in_progress = merge_job == MergeJobStatus::InProgress && !is_merge_suspended;
-      let first = pending.first();
       let is_job_in_progress = match first {
-         Some(first) => self.is_job_in_progress(index_id, &first.name).await?,
-         None => false,
+         Some(first) if is_merge_due && !first.is_replace() => self.is_job_in_progress(index_id, &first.name).await?,
+         _ => false,
+      };
+      let rejection = match first {
+         Some(replace) if replace.is_replace() => self.get_replace_rejection(replace, snapshot.as_ref(), &failed, limit).await?,
+         _ => None,
       };
 
       // Step 3: choose the work.
       let mut work = match first {
-         Some(replace) if replace.is_replace() => {
-            let floor = snapshot.as_ref().map(|snapshot| snapshot.state.get_rebuild_floor().to_string());
-            let is_named =
-               |claim: &ListedClaim| claim.body.kind == ClaimKind::Rebuild && claim.body.rebuild.as_deref() == Some(&replace.name);
-            let rejection = if floor.as_deref().is_some_and(|floor| replace.name.as_str() <= floor) {
-               Some(replace.reject(REASON_ROLLED_BACK))
-            } else if count_failed(&is_named) >= limit {
-               Some(replace.reject(REASON_BUILD_FAILURE))
-            } else {
-               None
-            };
-
-            Work::Rebuild { replace: replace.clone(), rejection }
-         }
+         Some(replace) if replace.is_replace() => Work::Rebuild { replace: replace.clone(), rejection },
          _ if is_merge_job_in_progress => Work::Merge,
-         _ if snapshot.is_some() && merge.triggered && !is_merge_suspended && !is_job_in_progress && self.host.can_merge() => Work::Merge,
+         _ if is_merge_due && !is_merge_suspended && !is_job_in_progress && self.host.can_merge() => Work::Merge,
          Some(large) if snapshot.is_some() && large.is_over_caps(&settings) => Work::Large { transaction: large.clone(), rejection: None },
          Some(_) => Work::Delta { limit: None, first: None, reject_first: false },
          None if !future_dated.is_empty() => Work::Delta { limit: None, first: None, reject_first: false },
@@ -1054,6 +1046,29 @@ impl Builder {
       }
 
       Ok(Step::Record(Box::new(committed)))
+   }
+
+   /// Reject a replace first in line when a rollback passed it, or when its rebuild claims
+   /// failed `mergeFailureLimit` times.
+   async fn get_replace_rejection(
+      &self,
+      replace: &PendingCommit,
+      snapshot: Option<&EpochSnapshot>,
+      failed: &FailedClaims<'_>,
+      limit: f64,
+   ) -> Result<Option<Rejection>> {
+      let is_rolled_back = snapshot.is_some_and(|snapshot| replace.name.as_str() <= snapshot.state.get_rebuild_floor());
+      let is_named = |claim: &ListedClaim| claim.body.kind == ClaimKind::Rebuild && claim.body.rebuild.as_deref() == Some(&replace.name);
+
+      if is_rolled_back {
+         return Ok(Some(replace.reject(REASON_ROLLED_BACK)));
+      }
+
+      if failed.count(is_named).await? >= limit {
+         return Ok(Some(replace.reject(REASON_BUILD_FAILURE)));
+      }
+
+      Ok(None)
    }
 
    /// Apply failed claims at epoch N + 1 to the chosen work: halve a delta batch after
@@ -1631,15 +1646,17 @@ fn get_epoch_segments(snapshot: Option<&EpochSnapshot>, content: &DeltaContent) 
 #[cfg(test)]
 mod tests {
    use super::*;
-   use crate::build::claims::{create_claim, ClaimContext};
+   use crate::build::claims::{create_claim, get_claims_prefix, ClaimContext};
    use crate::formats::permissions::Audience;
    use crate::ids::ksuid::Ksuid;
    use crate::producer::format::{Document, FieldValue};
    use crate::producer::producer::{Producer, Status};
+   use crate::testing::counting_blob_store::{CountingBlobStore, StoreOperation};
    use crate::testing::fixed_clock::FixedClock;
    use crate::testing::memory_blob_store::MemoryBlobStore;
 
    const NOW: i64 = 1_793_460_000_000;
+   const MERGE_LEASE_MILLIS: i64 = ((DEFAULT_SETTINGS.max_merge_seconds + crate::build::claims::LEASE_MARGIN_SECONDS) * 1000.0) as i64;
 
    struct Harness {
       clock: Arc<FixedClock>,
@@ -1659,12 +1676,27 @@ mod tests {
       }
 
       fn builder(&self, id: &str, host: Arc<dyn BuilderHost>) -> Builder {
+         self.builder_on(self.durable.clone(), id, host)
+      }
+
+      fn builder_on(&self, durable: Arc<dyn BlobStore>, id: &str, host: Arc<dyn BuilderHost>) -> Builder {
          Builder::new(BuilderOptions {
             clock: Some(self.clock.clone()),
             host: Some(host),
             builder_id: Some(id.to_string()),
-            ..BuilderOptions::new(self.durable.clone(), self.serving.clone())
+            ..BuilderOptions::new(durable, self.serving.clone())
          })
+      }
+
+      /// Claims of another builder, for tests that fake its failed attempts.
+      fn failing_claims(&self) -> ClaimContext<'_> {
+         ClaimContext {
+            store: self.durable.as_ref(),
+            clock: self.clock.as_ref(),
+            random: &SystemRandom,
+            settings: &DEFAULT_SETTINGS,
+            builder_id: "build-z",
+         }
       }
 
       async fn build(&self, id: &str) -> Vec<BuildRecord> {
@@ -1900,14 +1932,7 @@ mod tests {
       harness.clock.advance(1_000);
 
       let commit = harness.write(&[("b", "c-1")], &[]).await;
-      let random = SystemRandom;
-      let crashed = ClaimContext {
-         store: harness.durable.as_ref(),
-         clock: harness.clock.as_ref(),
-         random: &random,
-         settings: &DEFAULT_SETTINGS,
-         builder_id: "build-z",
-      };
+      let crashed = harness.failing_claims();
 
       // A builder that claimed epoch 2 and crashed.
       create_claim(&crashed, "news", 2, 0, ClaimTarget::of(ClaimKind::Delta)).await.unwrap().unwrap();
@@ -1962,14 +1987,7 @@ mod tests {
          commits.push(harness.write(&[(&format!("d{index}"), "c-1")], &[]).await);
       }
 
-      let random = SystemRandom;
-      let failing = ClaimContext {
-         store: harness.durable.as_ref(),
-         clock: harness.clock.as_ref(),
-         random: &random,
-         settings: &DEFAULT_SETTINGS,
-         builder_id: "build-z",
-      };
+      let failing = harness.failing_claims();
 
       for attempt in 0..3 {
          create_claim(&failing, "news", 2, attempt, ClaimTarget::of(ClaimKind::Delta)).await.unwrap().unwrap();
@@ -2120,7 +2138,7 @@ mod tests {
       }
 
       // The attempts fail when their leases pass with no output.
-      harness.clock.advance(((DEFAULT_SETTINGS.max_merge_seconds + crate::build::claims::LEASE_MARGIN_SECONDS) * 1000.0) as i64);
+      harness.clock.advance(MERGE_LEASE_MILLIS);
 
       let records = harness.build("build-a").await;
 
@@ -2288,13 +2306,110 @@ mod tests {
       assert_eq!(harness.status(&large).await, Status::Pending);
 
       // Once their leases pass with no output, the attempts failed.
-      harness.clock.advance(((DEFAULT_SETTINGS.max_merge_seconds + crate::build::claims::LEASE_MARGIN_SECONDS) * 1000.0) as i64);
+      harness.clock.advance(MERGE_LEASE_MILLIS);
 
       let records = crashing("build-c").build("news").await.unwrap();
       let Status::Rejected { report } = harness.status(&large).await else { panic!("expected a rejection") };
 
       assert_eq!(records[0].kind, Some(EpochKind::Advance));
       assert_eq!(report.reason, REASON_BUILD_FAILURE);
+   }
+
+   /// A builder whose durable tier counts reads, so a test can assert the claims it read.
+   fn counting_builder(harness: &Harness, id: &str) -> (Builder, Arc<CountingBlobStore>) {
+      let counting = Arc::new(CountingBlobStore::new(harness.durable.clone()));
+
+      (harness.builder_on(counting.clone(), id, Arc::new(UnlimitedHost)), counting)
+   }
+
+   fn count_claim_reads(counting: &CountingBlobStore) -> usize {
+      counting
+         .calls()
+         .iter()
+         .filter(|call| call.operation == StoreOperation::Get && call.key.starts_with(&get_claims_prefix("news")))
+         .count()
+   }
+
+   async fn build_step(builder: &Builder) -> BuildRecord {
+      let Step::Record(record) = builder.build_once("news").await.unwrap() else { panic!("expected a record") };
+
+      *record
+   }
+
+   #[tokio::test]
+   async fn an_idle_build_and_a_delta_read_no_claims() {
+      let harness = Harness::new();
+
+      harness.replace().await;
+      harness.build("build-a").await;
+      harness.clock.advance(1_000);
+
+      let (builder, counting) = counting_builder(&harness, "build-a");
+      let idle = build_step(&builder).await;
+
+      assert_eq!(idle.outcome, BuildOutcome::NothingPending);
+      assert_eq!(count_claim_reads(&counting), 0);
+
+      let commit = harness.write(&[("b", "c-1")], &[]).await;
+      let delta = build_step(&builder).await;
+
+      assert_eq!((delta.outcome, delta.kind), (BuildOutcome::Committed, Some(EpochKind::Delta)));
+      assert_eq!(harness.status(&commit).await, Status::Applied { epoch: 2 });
+      assert_eq!(count_claim_reads(&counting), 0);
+   }
+
+   #[tokio::test]
+   async fn rejects_a_replace_whose_rebuild_claims_failed() {
+      let harness = Harness::new();
+
+      harness.replace().await;
+      harness.build("build-a").await;
+      harness.clock.advance(1_000);
+
+      let replace = harness.replace().await;
+      let target = ClaimTarget { rebuild: Some(replace.to_string()), ..ClaimTarget::of(ClaimKind::Rebuild) };
+
+      for attempt in 0..3 {
+         create_claim(&harness.failing_claims(), "news", 2, attempt, target.clone()).await.unwrap().unwrap();
+         harness.clock.advance(MERGE_LEASE_MILLIS);
+      }
+
+      let (builder, counting) = counting_builder(&harness, "build-a");
+
+      build_step(&builder).await;
+
+      let Status::Rejected { report } = harness.status(&replace).await else { panic!("expected a rejection") };
+
+      assert_eq!(report.reason, REASON_BUILD_FAILURE);
+      assert!(count_claim_reads(&counting) > 0);
+   }
+
+   #[tokio::test]
+   async fn failed_merge_claims_suspend_a_due_merge() {
+      let harness = Harness::new();
+
+      harness.replace().await;
+      harness.build("build-a").await;
+      harness.clock.advance(1_000);
+      harness.write(&[("b", "c-1")], &[]).await;
+
+      let (builder, counting) = counting_builder(&harness, "build-a");
+
+      // The tiny base makes the delta's bytes exceed the ratio, so a merge is due.
+      assert_eq!(build_step(&builder).await.kind, Some(EpochKind::Delta));
+
+      for attempt in 0..3 {
+         create_claim(&harness.failing_claims(), "news", 3, attempt, ClaimTarget::of(ClaimKind::Merge)).await.unwrap().unwrap();
+         harness.clock.advance(MERGE_LEASE_MILLIS);
+      }
+
+      let commit = harness.write(&[("c", "c-1")], &[]).await;
+      let record = build_step(&builder).await;
+
+      assert_eq!(record.kind, Some(EpochKind::Delta));
+      assert!(record.merge.triggered);
+      assert_eq!(harness.status(&commit).await, Status::Applied { epoch: 3 });
+      assert!(count_claim_reads(&counting) > 0);
    }
 
    type Markers = Arc<std::sync::Mutex<std::collections::BTreeSet<String>>>;

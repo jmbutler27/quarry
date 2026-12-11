@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 
 use bytes::Bytes;
 use serde::{Deserialize, Serialize};
+use tokio::sync::OnceCell;
 
 use crate::build::log::{get_index_prefix, list_all};
 use crate::build::settings::IndexSettings;
@@ -14,10 +15,14 @@ use crate::ids::ksuid::RandomSource;
 use crate::manifest::manifest::get_log_key;
 use crate::storage::blob_store::{BlobStore, PutResult};
 use crate::storage::create_with_confirmation::create_with_confirmation;
+use crate::storage::run_bounded::map_bounded;
 
 pub const LEASE_MARGIN_SECONDS: f64 = 300.0;
 pub const MAX_ATTEMPT: u32 = 999;
 pub const FAILED_CLAIM_WINDOW_MILLIS: i64 = 24 * 3600 * 1000;
+
+/// Claim and log reads in flight at once while the builder lists failed claims.
+const CLAIM_READ_CONCURRENCY: usize = 16;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -138,7 +143,7 @@ pub enum ClaimSlot {
    Exhausted,
 }
 
-fn get_claims_prefix(index_id: &str) -> String {
+pub(crate) fn get_claims_prefix(index_id: &str) -> String {
    format!("{}claims/", get_index_prefix(index_id))
 }
 
@@ -320,21 +325,25 @@ async fn get_committing_builder(store: &dyn BlobStore, index_id: &str, epoch: u6
 /// so every existing claim of that epoch counts as failed.
 pub async fn list_failed_claims(store: &dyn BlobStore, index_id: &str, now: i64, claiming: Option<u64>) -> Result<Vec<ListedClaim>> {
    let listing = list_all(store, &get_claims_prefix(index_id), None, None).await?;
+   let recent: Vec<_> = listing.entries.iter().filter(|entry| now - entry.last_modified < FAILED_CLAIM_WINDOW_MILLIS).collect();
+   let read = map_bounded(&recent, CLAIM_READ_CONCURRENCY, |entry| read_claim(store, &entry.key, entry.last_modified)).await?;
    let mut by_epoch: BTreeMap<u64, Vec<ListedClaim>> = BTreeMap::new();
    let mut failed = Vec::new();
 
-   for entry in listing.entries.iter().filter(|entry| now - entry.last_modified < FAILED_CLAIM_WINDOW_MILLIS) {
-      if let Some(claim) = read_claim(store, &entry.key, entry.last_modified).await? {
-         by_epoch.entry(claim.epoch).or_default().push(claim);
-      }
+   for claim in read.into_iter().flatten() {
+      by_epoch.entry(claim.epoch).or_default().push(claim);
    }
+
+   let epochs: Vec<u64> = by_epoch.keys().copied().filter(|epoch| claiming != Some(*epoch)).collect();
+   let committers = map_bounded(&epochs, CLAIM_READ_CONCURRENCY, |&epoch| get_committing_builder(store, index_id, epoch)).await?;
+   let committers: BTreeMap<u64, Option<String>> = epochs.into_iter().zip(committers).collect();
 
    for (epoch, mut claims) in by_epoch {
       claims.sort_by_key(|claim| claim.attempt);
 
       let newest = claims.pop().expect("every listed epoch has a claim");
-      let is_newest_failed = claiming == Some(epoch)
-         || get_committing_builder(store, index_id, epoch).await?.is_some_and(|builder| builder != newest.body.builder);
+      let committer = committers.get(&epoch).and_then(Option::as_deref);
+      let is_newest_failed = claiming == Some(epoch) || committer.is_some_and(|builder| builder != newest.body.builder);
 
       failed.extend(claims);
 
@@ -344,6 +353,30 @@ pub async fn list_failed_claims(store: &dyn BlobStore, index_id: &str, now: i64,
    }
 
    Ok(failed)
+}
+
+/// The failed claims of an index, listed on first use, so a build that never asks reads no
+/// claims.
+pub struct FailedClaims<'a> {
+   store: &'a dyn BlobStore,
+   index_id: &'a str,
+   now: i64,
+   claiming: u64,
+   listed: OnceCell<Vec<ListedClaim>>,
+}
+
+impl<'a> FailedClaims<'a> {
+   /// `claiming` names the epoch whose next attempt the caller is about to create.
+   pub fn new(store: &'a dyn BlobStore, index_id: &'a str, now: i64, claiming: u64) -> FailedClaims<'a> {
+      FailedClaims { store, index_id, now, claiming, listed: OnceCell::new() }
+   }
+
+   /// Count the failed claims that `is_counted` accepts.
+   pub async fn count(&self, is_counted: impl Fn(&ListedClaim) -> bool) -> Result<f64> {
+      let listed = self.listed.get_or_try_init(|| list_failed_claims(self.store, self.index_id, self.now, Some(self.claiming))).await?;
+
+      Ok(listed.iter().filter(|claim| is_counted(claim)).count() as f64)
+   }
 }
 
 #[cfg(test)]
