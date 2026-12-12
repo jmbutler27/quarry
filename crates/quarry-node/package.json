@@ -1,6 +1,6 @@
 {
    "name": "@silvermine/quarry",
-   "version": "0.5.0",
+   "version": "0.6.0",
    "description": "Node.js binding for Quarry, a serverless hybrid search engine that keeps its index in object storage",
    "main": "index.js",
    "types": "index.d.ts",

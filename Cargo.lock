@@ -1826,7 +1826,7 @@ dependencies = [
 
 [[package]]
 name = "quarry-cli"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "async-trait",
  "aws-config",
@@ -1864,7 +1864,7 @@ dependencies = [
 
 [[package]]
 name = "quarry-node"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "aws-config",
  "aws-sdk-s3",
@@ -2191,7 +2191,7 @@ dependencies = [
 
 [[package]]
 name = "silvermine-quarry"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "async-trait",
  "aws-config",
