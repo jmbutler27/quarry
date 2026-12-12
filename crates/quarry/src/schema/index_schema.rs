@@ -62,6 +62,11 @@ pub struct Variant {
    #[serde(default, skip_serializing_if = "Option::is_none")]
    pub value_gap: Option<u32>,
 
+   /// Keeps the character span producers send for each token position, which highlights
+   /// return. Needs positions.
+   #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+   pub spans: bool,
+
    /// Makes this a pair variant derived by the builder from the named source variant.
    #[serde(default, skip_serializing_if = "Option::is_none")]
    pub pairs_of: Option<String>,
@@ -1209,6 +1214,10 @@ fn check_ranking_defaults(schema: &IndexSchema, problems: &mut Vec<String>) {
 
          if !is_valid_gap {
             problems.push(format!("valueGap on {name}.{variant} needs wordCounts, positions, and a value from 1 to {MAX_VALUE_GAP}"));
+         }
+
+         if config.spans && !config.positions {
+            problems.push(format!("spans on {name}.{variant} needs positions"));
          }
       }
 

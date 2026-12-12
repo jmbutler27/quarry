@@ -931,12 +931,19 @@ contains `highlights`, one entry per field variant that holds a query word:
      "harbor"]`, give `"positions": [0, 2]` and `"words": [6, 0]`.
    * **Variants** count only when they keep `positions` and the request sends tokens for
      them. A pair variant keeps no positions.
+   * **`spans`** is parallel to `positions`, when the variant keeps
+     [spans](producers.md#spans) and the producer sent them for the unit: the
+     `[start, end]` of each position, as the producer sent it. Otherwise the entry has no
+     `spans`.
    * **Child-unit fields** report only the best child of the hit, as `child`. `child` is
      the index of that child within the document, and it is the same child that
      `bestChild` names. A hit with no best child reports no child-unit field.
    * **Cost.** Highlights read positions for the returned page only, and phrase rescoring
      has often read them already. A field with no positions has no entry. A hit that holds
-     no query word in a field has no entry for that field.
+     no query word in a field has no entry for that field. For each requested field
+     variant that keeps spans, a hit also reads the span group of its document or best
+     child, whether or not the field holds a query word. The read runs in parallel with
+     the positions, so it adds no round.
 
 ### Depth
 
@@ -1004,7 +1011,7 @@ The values above are examples.
 | `hits[].stored` | The schema's `stored` fields from the document store |
 | `hits[].collapsed` | Present when the request [collapses](#collapse): how many other candidates share the hit's value |
 | `hits[].matchedEntries` | Present when the index has [access entries](formats/permissions.md#access-entries): the entries through which the caller reaches the hit, each by its place in the document's `entries` list, from 0. An entry is listed when the claims can see it and it passes each entry filter. A document that was written with no entries reports `[ 0 ]` |
-| `hits[].highlights` | Present when the request asks for [highlights](#highlights): each field variant's `field`, `variant`, `positions`, `words`, and for a child-unit field `child` |
+| `hits[].highlights` | Present when the request asks for [highlights](#highlights): each field variant's `field`, `variant`, `positions`, `words`, `spans` when the variant keeps them, and for a child-unit field `child` |
 | `hits[].sort` | Present when the request sorts: the hit's sort values, then its ID, which a [`searchAfter`](#sort) takes to continue after it |
 | `candidates` | Distinct eligible documents across the retrieval lists before paging |
 | `belowFloor` | Present and `true` when `fusion.belowFloor` is `nearest` and the hits came from below the similarity floors |
@@ -1114,14 +1121,14 @@ nothing to read costs nothing.
 | --- | --- | --- |
 | C1 | Commit log listing (durable tier) | The cached epoch was confirmed longer ago than the refresh interval |
 | C2 | Manifest (durable tier) | The epoch's manifest is not cached |
-| C3 | Each segment's metadata (`meta.bin`: partition directories, child map, permission index and string table, row group offsets, and a delta's dictionary index), the shared dictionary index, and the synonym set | Not cached |
+| C3 | Each segment's metadata (`meta.bin`: partition directories, child map, permission index and string table, row group and span group offsets, and a delta's dictionary index), the shared dictionary index, and the synonym set | Not cached |
 | C4 | The dictionary blocks for the query's term keys: one shared block per key, plus one block per key in each delta segment | Not cached |
 | 1 | Posting lists of up to 32 KiB in full, and heads of longer lists (every list in full in a segment scored exhaustively); visibility data (the permission groups the claims name, filter columns, and tombstones); document ID map entries for pins; probed partition ranges of the binary signature matrix and their row map entries | Not cached |
 | 2 | Blocks of blocked lists that can still matter (none in a segment scored exhaustively); int8 rows of vector candidates | Not cached |
 | 2B | Child-unit blocks still unread for candidates that can reach θ | The breadth-bonus cap is greater than 0 and round 2 pruned such blocks |
 | E | Posting blocks of each exact token that can hold a candidate's units, when not already fetched | `match` is `exactFirst`, `exactWordsFirst`, or `exact` |
 | 3 | Position groups (and their posting blocks, when not already fetched) for candidates in the phrase window; for a child-unit field, the group holding the best child, or every group whose block intersects the child range of a document with no best child | Phrase rescore is on and some positions-enabled variant has two or more query tokens (two or more distinct ones in `proximity` mode) |
-| 4 | Document store row groups for the returned page, one ranged read of `doc/rows.bin` each | Not cached |
+| 4 | Document store row groups for the returned page, one ranged read of `doc/rows.bin` each; with highlights, the span group of each hit's document or best child, one ranged read of `doc/spans.bin` or `doc/child-spans.bin` each, in parallel with its positions | Not cached |
 
 The depth of the request sets how much rounds 1 and 2 read:
 

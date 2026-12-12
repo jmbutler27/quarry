@@ -52,6 +52,13 @@ pub(crate) struct OrdinalRange {
    end: u32,
 }
 
+impl OrdinalRange {
+   /// The first unit, which is the unit itself for a range of one.
+   pub(crate) fn start(&self) -> u32 {
+      self.start
+   }
+}
+
 /// One unit's positions: an entry of a cached position group.
 #[derive(Clone)]
 struct UnitPositions {

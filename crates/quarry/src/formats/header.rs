@@ -30,6 +30,7 @@ pub enum Magic {
    RowGroupOffsets,
    SharedDictionary,
    WordList,
+   Spans,
 }
 
 impl Magic {
@@ -53,6 +54,7 @@ impl Magic {
          Magic::RowGroupOffsets => "BSRO",
          Magic::SharedDictionary => "BSSD",
          Magic::WordList => "BSWL",
+         Magic::Spans => "BSSN",
       }
    }
 }

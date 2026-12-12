@@ -114,6 +114,10 @@ indexes/{indexId}/
       *vec/{field}/partitions.bin            IVF centroids and offsets (BSVP)
       doc/rows.bin                           document store row groups of 128 rows, back to back
       *doc/offsets.bin                       each row group's byte range in doc/rows.bin (BSRO)
+      doc/spans.bin                          span groups of document-unit fields (BSSN)
+      *doc/span-offsets.bin                  each span group's byte range in doc/spans.bin (BSRO)
+      doc/child-spans.bin                    span groups of child-unit fields (BSSN)
+      *doc/child-span-offsets.bin            each span group's byte range in doc/child-spans.bin (BSRO)
       src/{nnnn}.json.gz                     source rows, read only by merges (durable tier only)
       *aud/index.bin                         permission index: the audience groups (BSPX)
       aud/groups.bin                         audience records and document bitmaps (BSPG)
