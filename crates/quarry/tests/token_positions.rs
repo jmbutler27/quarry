@@ -295,6 +295,16 @@ async fn a_one_word_synonym_matches_phrases_and_a_longer_one_does_not() {
    assert!(one_word > 0.9, "{one_word}");
    assert_eq!(not_neighbors, 0.0);
    assert_eq!(several_words, 0.0);
+
+   // A position that a one-word synonym matched names the request word it came from.
+   let request = json!({ "index": "test", "tokens": { "forms": [ "fast", null, "run" ] }, "highlight": {} });
+   let response = engine.search(serde_json::from_value(request).unwrap()).await.unwrap();
+   let near = response.hits.iter().find(|hit| hit.id == "near").unwrap();
+
+   assert_eq!(
+      serde_json::to_value(&near.highlights).unwrap(),
+      json!([ { "field": "title", "variant": "forms", "positions": [0, 1], "words": [2, 0] } ])
+   );
 }
 
 #[tokio::test]
@@ -405,7 +415,7 @@ async fn highlights_list_where_each_query_word_occurs() {
    let highlights = serde_json::to_value(&response.hits[0].highlights).unwrap();
 
    // A position holding any form of a word counts once, and pair variants keep no positions.
-   assert_eq!(highlights, json!([ { "field": "title", "variant": "forms", "positions": [0, 1, 3, 4] } ]));
+   assert_eq!(highlights, json!([ { "field": "title", "variant": "forms", "positions": [0, 1, 3, 4], "words": [0, 1, 0, 1] } ]));
 
    let without = json!({ "index": "test", "tokens": { "forms": [ "run" ] } });
    let response = engine.search(serde_json::from_value(without).unwrap()).await.unwrap();
@@ -748,7 +758,23 @@ async fn highlights_report_positions_as_sent_with_their_gaps() {
 
    assert_eq!(
       get_highlights(&engine, json!(["run", null, "fast"])).await,
-      json!([ { "field": "title", "variant": "forms", "positions": [1, 3] } ])
+      json!([ { "field": "title", "variant": "forms", "positions": [1, 3], "words": [0, 2] } ])
+   );
+}
+
+#[tokio::test]
+async fn highlight_words_name_the_request_token_found_at_each_position() {
+   let engine = build_engine(vec![make_document("a", json!(["harbor", null, "ferry", null, "returns", "to", "the", "harbor"]))]).await;
+
+   // A repeated request word is named by its first index, and a position holding two
+   // request words by the lower one.
+   assert_eq!(
+      get_highlights(&engine, json!(["returns", null, "to", null, "harbor", null, "ferry", "harbor"])).await,
+      json!([ { "field": "title", "variant": "forms", "positions": [0, 2, 4, 5, 7], "words": [4, 6, 0, 2, 4] } ])
+   );
+   assert_eq!(
+      get_highlights(&engine, json!([["ferry", "boat"], "ferry"])).await,
+      json!([ { "field": "title", "variant": "forms", "positions": [2], "words": [0] } ])
    );
 }
 
@@ -837,6 +863,6 @@ async fn merging_keeps_empty_positions() {
 
    assert_eq!(
       get_highlights(&engine, json!(["run", "fast"])).await,
-      json!([ { "field": "title", "variant": "forms", "positions": [1, 3] } ])
+      json!([ { "field": "title", "variant": "forms", "positions": [1, 3], "words": [0, 1] } ])
    );
 }

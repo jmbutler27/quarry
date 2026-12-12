@@ -140,17 +140,24 @@ pub fn list_distinct_tokens(positions: &[TokenPosition]) -> Vec<&str> {
 /// first-seen order. A word that shares only some alternatives with another stays its own,
 /// and an empty position is no word.
 pub fn list_distinct_words(positions: &[TokenPosition]) -> Vec<&TokenPosition> {
+   iter_distinct_words(positions).map(|(_, position)| position).collect()
+}
+
+/// List the index of each distinct word's first position, as `list_distinct_words` picks
+/// them.
+pub fn list_distinct_word_indexes(positions: &[TokenPosition]) -> Vec<usize> {
+   iter_distinct_words(positions).map(|(index, _)| index).collect()
+}
+
+fn iter_distinct_words(positions: &[TokenPosition]) -> impl Iterator<Item = (usize, &TokenPosition)> {
    let mut seen_tokens: HashSet<&str> = HashSet::with_capacity(positions.len());
    let mut seen_keys: HashSet<Vec<&str>> = HashSet::new();
 
-   positions
-      .iter()
-      .filter(|position| match position {
-         TokenPosition::One(token) => seen_tokens.insert(token),
-         TokenPosition::Many(_) => seen_keys.insert(position.get_word_key()),
-         TokenPosition::Empty => false,
-      })
-      .collect()
+   positions.iter().enumerate().filter(move |(_, position)| match position {
+      TokenPosition::One(token) => seen_tokens.insert(token),
+      TokenPosition::Many(_) => seen_keys.insert(position.get_word_key()),
+      TokenPosition::Empty => false,
+   })
 }
 
 /// List a field's values, in order, as each value's first token position followed by its

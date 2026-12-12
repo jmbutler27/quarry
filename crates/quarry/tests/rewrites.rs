@@ -171,6 +171,21 @@ async fn a_run_together_word_splits_into_the_two_words_it_joins() {
 }
 
 #[tokio::test]
+async fn highlight_words_name_the_typed_word_a_split_replaced() {
+   let engine = build_engine(&get_repair_corpus()).await;
+   let response =
+      search(&engine, json!({ "tokens": { "exact": [ "오늘날씨", "해설" ] }, "repair": repair(json!({})), "highlight": {} })).await;
+   let highlights = |id: &str| {
+      let hit = response.hits.iter().find(|hit| hit.id == id).unwrap();
+
+      serde_json::to_value(&hit.highlights).unwrap()
+   };
+
+   assert_eq!(highlights("k1"), json!([ { "field": "title", "variant": "exact", "positions": [0, 1], "words": [0, 0] } ]));
+   assert_eq!(highlights("k3"), json!([ { "field": "title", "variant": "exact", "positions": [0, 1], "words": [0, 1] } ]));
+}
+
+#[tokio::test]
 async fn skipped_words_words_with_digits_and_short_words_are_never_repaired() {
    let engine = build_engine(&get_repair_corpus()).await;
 

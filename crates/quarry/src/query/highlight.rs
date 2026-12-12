@@ -9,7 +9,7 @@ use serde::Serialize;
 
 use crate::errors::Result;
 use crate::formats::document_store::Tokens;
-use crate::formats::token_position::list_distinct_words;
+use crate::formats::token_position::list_distinct_word_indexes;
 use crate::query::phrase::{get_candidate_range, get_positioned_field, list_word_positions, OrdinalRange, PhraseCandidate};
 use crate::query::segment_state::SegmentState;
 use crate::schema::index_schema::{IndexSchema, Unit};
@@ -28,6 +28,10 @@ pub struct Highlight {
 
    /// The token positions holding a query word, ascending, each once.
    pub positions: Vec<u32>,
+
+   /// For each position, the index in the request's tokens for the variant of the word
+   /// found there; the lowest such index when several match.
+   pub words: Vec<u32>,
 }
 
 /// One highlight to read: a field variant and the units of the hit it covers.
@@ -75,20 +79,30 @@ pub async fn list_highlights(
 
    let found = try_join_all(reads.iter().map(|read| async move {
       let field_variant = format!("{}.{}", read.field, read.variant);
-      let words = list_distinct_words(&tokens[read.variant]);
-      let lists = try_join_all(words.iter().map(|word| list_word_positions(segment, &field_variant, word.tokens(), read.range))).await?;
-      let mut positions: Vec<u32> = lists.into_iter().flatten().collect();
+      let request = &tokens[read.variant];
+      let words = list_distinct_word_indexes(request);
+      let lists =
+         try_join_all(words.iter().map(|&word| list_word_positions(segment, &field_variant, request[word].tokens(), read.range))).await?;
+      let mut matches: Vec<(u32, u32)> = words
+         .iter()
+         .zip(lists)
+         .flat_map(|(&word, positions)| positions.into_iter().map(move |position| (position, word as u32)))
+         .collect();
 
-      positions.sort_unstable();
-      positions.dedup();
-      Ok::<_, crate::errors::QuarryError>(positions)
+      matches.sort_unstable();
+      matches.dedup_by_key(|(position, _)| *position);
+      Ok::<_, crate::errors::QuarryError>(matches)
    }))
    .await?;
 
    Ok(reads
       .into_iter()
       .zip(found)
-      .filter(|(_, positions)| !positions.is_empty())
-      .map(|(read, positions)| Highlight { field: read.field.to_string(), variant: read.variant.to_string(), child: read.child, positions })
+      .filter(|(_, matches)| !matches.is_empty())
+      .map(|(read, matches)| {
+         let (positions, words) = matches.into_iter().unzip();
+
+         Highlight { field: read.field.to_string(), variant: read.variant.to_string(), child: read.child, positions, words }
+      })
       .collect())
 }

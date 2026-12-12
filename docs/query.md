@@ -906,8 +906,8 @@ contains `highlights`, one entry per field variant that holds a query word:
 
 ```json
 "highlights": [
-   { "field": "body", "variant": "exact", "child": 3, "positions": [ 12, 13, 40 ] },
-   { "field": "title", "variant": "exact", "positions": [ 0 ] }
+   { "field": "body", "variant": "exact", "child": 3, "positions": [ 12, 13, 40 ], "words": [ 0, 1, 0 ] },
+   { "field": "title", "variant": "exact", "positions": [ 0 ], "words": [ 1 ] }
 ]
 ```
 
@@ -916,9 +916,19 @@ contains `highlights`, one entry per field variant that holds a query word:
      [empty positions](producers.md#empty-positions) as the producer sent them. The
      producer analyzed the text. Thus the caller maps each position back to the span of
      text that it came from, and marks that span.
-   * **Words** are the tokens of the request for the variant, with any one-word synonym
-     that expanded them ([Synonyms](synonyms.md)). A position that holds any alternative
-     of a word counts.
+   * **Query words** are the tokens of the request for the variant, with any one-word
+     synonym that expanded them ([Synonyms](synonyms.md)). A position that holds any
+     alternative of a word counts.
+   * **`words`** is parallel to `positions`. Each value is the index, in the request's
+     `tokens[variant]` array, of the token that matched at that position. A match through
+     an alternative or a synonym gives the index of the request token that it came from.
+     The indexes are those of the request as sent: when [repair](#wildcards-and-repair)
+     replaces a word with several, each of them gives the index of the replaced word.
+     When more than one request token matches a position, the value is the lowest index.
+     Thus a request token that repeats an earlier one is never named. For example, a
+     title "Harbor Ferry Returns", sent as `["harbor", null, "ferry", null, "returns"]`,
+     and a request with `tokens.exact` = `["ferry", null, "to", null, "the", null,
+     "harbor"]`, give `"positions": [0, 2]` and `"words": [6, 0]`.
    * **Variants** count only when they keep `positions` and the request sends tokens for
      them. A pair variant keeps no positions.
    * **Child-unit fields** report only the best child of the hit, as `child`. `child` is
@@ -994,7 +1004,7 @@ The values above are examples.
 | `hits[].stored` | The schema's `stored` fields from the document store |
 | `hits[].collapsed` | Present when the request [collapses](#collapse): how many other candidates share the hit's value |
 | `hits[].matchedEntries` | Present when the index has [access entries](formats/permissions.md#access-entries): the entries through which the caller reaches the hit, each by its place in the document's `entries` list, from 0. An entry is listed when the claims can see it and it passes each entry filter. A document that was written with no entries reports `[ 0 ]` |
-| `hits[].highlights` | Present when the request asks for [highlights](#highlights): each field variant's `field`, `variant`, `positions`, and for a child-unit field `child` |
+| `hits[].highlights` | Present when the request asks for [highlights](#highlights): each field variant's `field`, `variant`, `positions`, `words`, and for a child-unit field `child` |
 | `hits[].sort` | Present when the request sorts: the hit's sort values, then its ID, which a [`searchAfter`](#sort) takes to continue after it |
 | `candidates` | Distinct eligible documents across the retrieval lists before paging |
 | `belowFloor` | Present and `true` when `fusion.belowFloor` is `nearest` and the hits came from below the similarity floors |

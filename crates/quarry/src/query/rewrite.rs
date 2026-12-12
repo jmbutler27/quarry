@@ -255,6 +255,34 @@ fn repair_words(vocabulary: &Vocabulary, rewritten: &mut Rewritten, scope: &Face
    rewritten.rewrites.extend(found);
 }
 
+/// Map an index in a variant's tokens after rewriting back to the index the request sent:
+/// a repair that replaced a missing word with several splices them in, so each one maps to
+/// the typed word, and later indexes shift back.
+pub fn get_typed_index(rewrites: &[Rewrite], variant: &str, index: usize) -> usize {
+   let mut splices: Vec<&Rewrite> =
+      rewrites.iter().filter(|rewrite| rewrite.applied && rewrite.reason == RewriteReason::Missing && rewrite.variant == variant).collect();
+   let mut added = 0_isize;
+
+   splices.sort_by_key(|rewrite| rewrite.position);
+
+   for splice in splices {
+      let start = (splice.position as isize + added) as usize;
+      let end = start + splice.replacement.len();
+
+      if index < start {
+         break;
+      }
+
+      if index < end {
+         return splice.position;
+      }
+
+      added += splice.replacement.len() as isize - 1;
+   }
+
+   (index as isize - added) as usize
+}
+
 /// What `suggest` returns: the rewrites a search would make, with no search.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct SuggestResponse {
@@ -291,4 +319,37 @@ pub async fn prepare_request(context: &SearchContext, view: &EpochView, request:
    }
 
    Ok(rewritten)
+}
+
+#[cfg(test)]
+mod tests {
+   use super::*;
+
+   fn rewrite(position: usize, replacement: &[&str], reason: RewriteReason, applied: bool) -> Rewrite {
+      Rewrite {
+         variant: "v".to_string(),
+         position,
+         typed: "typed".to_string(),
+         documents: Some(0),
+         replacement: replacement.iter().map(|word| word.to_string()).collect(),
+         reason,
+         applied,
+      }
+   }
+
+   #[test]
+   fn maps_rewritten_indexes_back_to_typed_ones() {
+      // Typed [a, bc, d, ef, g] became [a, b, c, d, e, f, g]; a rare word and an unapplied
+      // split change no index.
+      let rewrites = vec![
+         rewrite(3, &["e", "f"], RewriteReason::Missing, true),
+         rewrite(1, &["b", "c"], RewriteReason::Missing, true),
+         rewrite(0, &["x", "y"], RewriteReason::Rare, true),
+         rewrite(4, &["x", "y"], RewriteReason::Missing, false),
+      ];
+      let typed: Vec<usize> = (0..7).map(|index| get_typed_index(&rewrites, "v", index)).collect();
+
+      assert_eq!(typed, vec![0, 1, 1, 2, 3, 3, 4]);
+      assert_eq!(get_typed_index(&rewrites, "other", 5), 5);
+   }
 }

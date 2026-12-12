@@ -35,7 +35,7 @@ use crate::query::request::{
    to_exact_request, to_word_list_request, AppliesTo, BelowFloor, Claim, Filter, MatchMode, NormalizedRequest, QueryVector, RecencyCurve,
    SimilarityVector, SortKey, UnknownWord, WordList, WordListWords,
 };
-use crate::query::rewrite::{prepare_request, Rewrite};
+use crate::query::rewrite::{get_typed_index, prepare_request, Rewrite};
 use crate::query::segment_reader::{load_tombstones, CachedObject, SegmentReader, TieredStore};
 use crate::query::segment_state::SegmentState;
 use crate::query::shared_dictionary::SharedDictionary;
@@ -1714,13 +1714,20 @@ pub async fn search_epoch(context: &SearchContext, view: &EpochView, request: No
    })
    .await?;
    let request = &rewritten.request;
+   let mut hits = found.hits;
+
+   for highlight in hits.iter_mut().flat_map(|hit| hit.highlights.iter_mut().flatten()) {
+      for word in &mut highlight.words {
+         *word = get_typed_index(&rewritten.rewrites, &highlight.variant, *word as usize) as u32;
+      }
+   }
 
    Ok(SearchResponse {
       index: view.index.clone(),
       epoch: view.epoch,
       depth: request.depth,
       vector_depth: request.vector_depth,
-      hits: found.hits,
+      hits,
       candidates: found.candidates,
       below_floor: found.below_floor,
       facets: found.facets,

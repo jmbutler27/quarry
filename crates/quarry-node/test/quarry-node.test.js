@@ -129,7 +129,7 @@ test('takes null as an empty position in documents and requests', async () => {
    const response = await quarry.search({ index: 'gaps', tokens: { exact: [ 'harbor', null, 'bridge' ] }, highlight: {} });
 
    assert.deepEqual(response.hits.map((hit) => { return hit.id; }), [ 'gap' ]);
-   assert.deepEqual(response.hits[0].highlights, [ { field: 'title', variant: 'exact', positions: [ 0, 2 ] } ]);
+   assert.deepEqual(response.hits[0].highlights, [ { field: 'title', variant: 'exact', positions: [ 0, 2 ], words: [ 0, 2 ] } ]);
 });
 
 test('shares a replace among writers, and commits it once', async () => {

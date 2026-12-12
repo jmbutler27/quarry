@@ -106,6 +106,7 @@ pub fn list_phrase_tokens<'a>(request: &'a NormalizedRequest, synonym_terms: &Ha
 
 /// Add each one-word synonym to the positions of the word it stands for, so a phrase can
 /// match through it. A synonym of several words has no one position to join.
+/// Each variant keeps its positions index for index, so highlights can name request words.
 pub fn join_synonym_tokens<'a>(request: &'a NormalizedRequest, synonym_terms: &HashMap<String, Vec<SynonymTerm>>) -> Cow<'a, Tokens> {
    if synonym_terms.is_empty() {
       return Cow::Borrowed(&request.tokens);

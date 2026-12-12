@@ -1013,8 +1013,8 @@ async fn highlights_read_a_child_field_in_the_best_child_only() {
    assert_eq!(
       serde_json::to_value(&response.hits[0].highlights).unwrap(),
       json!([
-         { "field": "body", "variant": "exact", "child": 1, "positions": [1, 4, 5] },
-         { "field": "title", "variant": "exact", "positions": [1] },
+         { "field": "body", "variant": "exact", "child": 1, "positions": [1, 4, 5], "words": [0, 0, 1] },
+         { "field": "title", "variant": "exact", "positions": [1], "words": [1] },
       ])
    );
 
