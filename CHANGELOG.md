@@ -3,6 +3,29 @@
 All notable changes to this project will be documented in this file.
 See [our coding standards][commit-messages] for commit guidelines.
 
+## [0.6.0](https://github.com/silvermine/quarry/compare/v0.5.0...v0.6.0) (2026-12-12)
+
+
+### ⚠ BREAKING CHANGES
+
+* `hits[].sort` and `searchAfter` have a new shape: the sort values, the exact tier, the
+  score, and the tie-break values, then the ID. A cursor in the old shape is rejected;
+  there is no compatibility path.
+
+### Features
+
+* add a filter that excludes number and date ranges ([7d69392](https://github.com/silvermine/quarry/commit/7d6939203e413374429b9c8d5382f797f4cc7fb7))
+* let a sort order every document that matches the words ([32c88b9](https://github.com/silvermine/quarry/commit/32c88b9aab4d6521de6bd52cbcbd2536fccd07df))
+* measure how each returned hit matches the query ([0093235](https://github.com/silvermine/quarry/commit/0093235cf9da6406c4acbc3b88449535bf958ff2))
+* name the request word at each highlight position ([ebe6c30](https://github.com/silvermine/quarry/commit/ebe6c30faee091f97e484dec5b787488bae2d78c))
+* return the character span of each highlight position ([8c7fc73](https://github.com/silvermine/quarry/commit/8c7fc73dbae31499504a57fca4e0d89e9aba271f))
+
+
+### Performance Improvements
+
+* read failed claims only when a rule needs them ([0d62ccb](https://github.com/silvermine/quarry/commit/0d62ccb83baf0ace6e677c536bec902d8b74b155))
+
+
 ## [0.5.0](https://github.com/silvermine/quarry/compare/v0.4.0...v0.5.0) (2026-12-05)
 
 
