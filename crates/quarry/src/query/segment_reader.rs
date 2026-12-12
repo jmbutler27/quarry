@@ -13,10 +13,11 @@ use futures::{StreamExt, TryStreamExt};
 use crate::build::log::get_segment_prefix;
 use crate::cache::lru_cache::LruCache;
 use crate::errors::{QuarryError, Result};
-use crate::formats::byte_reader::ByteReader;
-use crate::formats::document_store::{decode_child_map, decode_raw_row_group, decode_row_group, DocumentRow, IDMap, RawRowGroup};
+use crate::formats::document_store::{
+   decode_child_map, decode_group_offsets, decode_raw_row_group, decode_row_group, DocumentRow, IDMap, RawRowGroup,
+};
 use crate::formats::fast_values::{FastValueColumn, FastValueKind};
-use crate::formats::header::{read_header, Magic, HEADER_SIZE};
+use crate::formats::header::HEADER_SIZE;
 use crate::formats::lexical::dictionary::{
    find_block_range, parse_dictionary_index, DictionaryBlock, DictionaryBlockRange, DictionaryEntry,
 };
@@ -29,7 +30,7 @@ use crate::formats::permissions::{AttributeSpec, BitmapRange, PermissionIndex};
 use crate::formats::roaring::{decode_roaring, TombstoneSet};
 use crate::formats::segment_meta::parse_segment_meta;
 use crate::formats::vectors::{parse_partition_directory, parse_row_map, PartitionDirectory, RowOwner};
-use crate::manifest::segment_entry::{SegmentEntry, VectorFieldRecord};
+use crate::manifest::segment_entry::{SegmentEntry, SpansRef, VectorFieldRecord};
 use crate::metrics::read_context::record_read;
 use crate::query::shared_dictionary::SharedDictionary;
 use crate::storage::blob_store::{BlobStore, ByteRange};
@@ -573,22 +574,32 @@ impl SegmentReader {
 
    /// The object key of the row groups, and the byte range of one of them.
    async fn get_row_group_range(&self, index: usize) -> Result<(String, u64, u64)> {
-      let docstore = &self.entry.docstore;
-      let key = self.get_object_key(&docstore.rows);
+      self.get_group_range(&self.entry.docstore.rows, &self.entry.docstore.offsets, index).await
+   }
 
-      let table = self
-         .load::<Vec<u32>, _>(&docstore.offsets, |bytes| {
-            let header = read_header(&bytes, Magic::RowGroupOffsets)?;
-            let mut reader = ByteReader::at(&bytes, HEADER_SIZE);
-
-            (0..(header.record_count as usize + 1)).map(|_| reader.read_u32()).collect()
-         })
-         .await?;
+   /// The key of an object of concatenated groups, and the byte range of one of them.
+   async fn get_group_range(&self, data: &str, offsets: &str, index: usize) -> Result<(String, u64, u64)> {
+      let table = self.load::<Vec<u32>, _>(offsets, |bytes| decode_group_offsets(&bytes)).await?;
 
       match (table.get(index), table.get(index + 1)) {
-         (Some(&start), Some(&end)) => Ok((key, start as u64, end as u64)),
-         _ => Err(QuarryError::CorruptData(format!("no row group {}", index))),
+         (Some(&start), Some(&end)) => Ok((self.get_object_key(data), start as u64, end as u64)),
+         _ => Err(QuarryError::CorruptData(format!("no group {index} in {data}"))),
       }
+   }
+
+   /// The span group that holds a unit, as stored: a document's for `spans`, or a child's,
+   /// by child ordinal, for `childSpans`. Readers keep only the unit they need.
+   pub async fn get_span_group(&self, store: &SpansRef, unit: u32) -> Result<Arc<Bytes>> {
+      let index = (unit / store.units_per_group) as usize;
+      let (key, start, end) = self.get_group_range(&store.data, &store.offsets, index).await?;
+
+      get_or_load(&self.cache, &format!("{key}#{index}"), || async {
+         let bytes = self.store.get(&key, to_range(start, end - start)).await?;
+         let size = bytes.len() as u64;
+
+         Ok((bytes, size))
+      })
+      .await
    }
 
    /// Every row of a row group, parsed, for a builder that reads most of them.

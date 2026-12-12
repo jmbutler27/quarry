@@ -21,6 +21,7 @@ use crate::build::segment_writer::{EncodedVectorRow, SegmentChild, SegmentDocume
 use crate::build::shared_dictionary_writer::build_shared_dictionary;
 use crate::errors::{QuarryError, Result};
 use crate::formats::permissions::{AccessEntry, Audience};
+use crate::formats::spans::FieldSpans;
 use crate::formats::vectors::NO_CHILD;
 use crate::ids::ksuid::generate_ksuid;
 
@@ -51,6 +52,8 @@ struct SourceRow {
    audiences: Vec<Audience>,
    #[serde(default)]
    entries: Vec<AccessEntry>,
+   #[serde(default)]
+   spans: FieldSpans,
 }
 
 #[derive(Deserialize)]
@@ -61,6 +64,8 @@ struct SourceRowChild {
    anchor: Option<Value>,
    #[serde(default)]
    text: IndexMap<String, Tokens>,
+   #[serde(default)]
+   spans: FieldSpans,
 }
 
 /// Release the spare capacity a token list gets while it is read from JSON text of
@@ -75,6 +80,17 @@ fn shrink_text(mut text: IndexMap<String, Tokens>) -> IndexMap<String, Tokens> {
    text
 }
 
+/// Release spans' spare capacity, as `shrink_text` does for tokens.
+fn shrink_spans(mut spans: FieldSpans) -> FieldSpans {
+   for variants in spans.values_mut() {
+      variants.values_mut().for_each(Vec::shrink_to_fit);
+      variants.shrink_to_fit();
+   }
+
+   spans.shrink_to_fit();
+   spans
+}
+
 impl SourceRowChild {
    fn into_child(self) -> Result<SegmentChild> {
       let key = self.key.ok_or_else(|| corrupt("source child has no key"))?;
@@ -83,7 +99,7 @@ impl SourceRowChild {
          _ => None,
       };
 
-      Ok(SegmentChild { key, anchor, text: shrink_text(self.text), ..SegmentChild::default() })
+      Ok(SegmentChild { key, anchor, text: shrink_text(self.text), spans: shrink_spans(self.spans), ..SegmentChild::default() })
    }
 }
 
@@ -106,6 +122,7 @@ impl SourceRow {
          stored: self.stored,
          audiences: self.audiences,
          entries: self.entries,
+         spans: shrink_spans(self.spans),
          ..SegmentDocument::default()
       })
    }

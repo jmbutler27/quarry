@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize, Serializer};
 use serde_json::{Map, Value};
 
 use crate::formats::document_store::SOURCE_PREFIX;
+use crate::formats::spans::get_span_field_name;
 
 /// An object's recorded length and checksum, from a manifest's object tables.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -53,6 +54,28 @@ pub struct DocstoreRef {
    pub groups: u32,
    pub rows: String,
    pub offsets: String,
+}
+
+/// One unit kind's character spans: groups of `units_per_group` units, concatenated in
+/// `data`, at the byte offsets in `offsets`, each unit holding one list per entry of
+/// `fields` (`{field}.{variant}`), in that order.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SpansRef {
+   pub units_per_group: u32,
+   pub groups: u32,
+   pub fields: Vec<String>,
+   pub data: String,
+   pub offsets: String,
+}
+
+impl SpansRef {
+   /// The index of a field variant in `fields`, when the store keeps its spans.
+   pub fn get_field_index(&self, field: &str, variant: &str) -> Option<usize> {
+      let name = get_span_field_name(field, variant);
+
+      self.fields.iter().position(|listed| *listed == name)
+   }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -127,6 +150,13 @@ pub struct SegmentEntry {
    /// The segment's word list, when the schema lists words (docs/formats/word-list.md).
    #[serde(default)]
    pub words: Option<String>,
+
+   /// The character spans of document-unit and child-unit text fields, when the schema
+   /// keeps spans for any (docs/formats/document-store.md#spans-bssn).
+   #[serde(default)]
+   pub spans: Option<SpansRef>,
+   #[serde(default)]
+   pub child_spans: Option<SpansRef>,
    pub objects: IndexMap<String, ObjectRecord>,
 }
 
@@ -186,6 +216,14 @@ impl Serialize for WrittenEntry<'_> {
          map.serialize_entry("words", words)?;
       }
 
+      if let Some(spans) = &entry.spans {
+         map.serialize_entry("spans", spans)?;
+      }
+
+      if let Some(spans) = &entry.child_spans {
+         map.serialize_entry("childSpans", spans)?;
+      }
+
       map.end()
    }
 }
@@ -242,6 +280,7 @@ impl SegmentEntry {
 
       roles.insert(&self.dict.blocks, ObjectRole::Dictionary);
       roles.insert(&self.docstore.rows, ObjectRole::StoredFields);
+      roles.extend(self.spans.iter().chain(&self.child_spans).map(|spans| (spans.data.as_str(), ObjectRole::StoredFields)));
       roles.extend(self.postings.iter().map(|path| (path.as_str(), ObjectRole::Postings)));
       roles.extend(self.positions.iter().map(|path| (path.as_str(), ObjectRole::Positions)));
       for vectors in self.vectors.values() {

@@ -18,6 +18,7 @@ use crate::formats::byte_reader::ByteReader;
 use crate::formats::byte_writer::ByteWriter;
 use crate::formats::header::{read_header, write_header, Magic, HEADER_SIZE};
 use crate::formats::permissions::{AccessEntry, Audience};
+use crate::formats::spans::FieldSpans;
 use crate::formats::token_position::TokenList;
 use crate::schema::canonical_json::{write_js_key, write_js_string, JsJson};
 
@@ -269,19 +270,33 @@ pub struct EncodedRowGroups {
 /// offsets of each group within the shared rows object.
 pub fn encode_row_groups(rows: &[DocumentRow]) -> Result<EncodedRowGroups> {
    let groups = rows.chunks(ROWS_PER_GROUP).map(encode_row_group).collect::<Result<Vec<_>>>()?;
+
+   Ok(EncodedRowGroups { groups: groups.len(), rows: groups.concat(), offsets: encode_group_offsets(&groups) })
+}
+
+/// Encode the offsets (`BSRO`) of groups stored one after another in one object: each
+/// group's start, then the object's length.
+pub fn encode_group_offsets(groups: &[Vec<u8>]) -> Vec<u8> {
    let mut offsets = ByteWriter::with_capacity(HEADER_SIZE + (4 * (groups.len() + 1)));
-   let mut bytes = Vec::with_capacity(groups.iter().map(Vec::len).sum());
+   let mut offset = 0u32;
 
    write_header(&mut offsets, Magic::RowGroupOffsets, groups.len() as u32, 0);
 
-   for group in &groups {
-      offsets.write_u32(bytes.len() as u32);
-      bytes.extend_from_slice(group);
+   for group in groups {
+      offsets.write_u32(offset);
+      offset += group.len() as u32;
    }
 
-   offsets.write_u32(bytes.len() as u32);
+   offsets.write_u32(offset);
+   offsets.into_bytes()
+}
 
-   Ok(EncodedRowGroups { groups: groups.len(), rows: bytes, offsets: offsets.into_bytes() })
+/// Decode group offsets (`BSRO`): each group's start, then the object's length.
+pub fn decode_group_offsets(bytes: &[u8]) -> Result<Vec<u32>> {
+   let header = read_header(bytes, Magic::RowGroupOffsets)?;
+   let mut reader = ByteReader::at(bytes, HEADER_SIZE);
+
+   (0..(header.record_count as usize + 1)).map(|_| reader.read_u32()).collect()
 }
 
 /// Decode a child map, or an object of the same format, into running totals: each
@@ -341,6 +356,10 @@ pub struct SourceChild {
    #[serde(default)]
    pub anchor: Option<String>,
    pub text: IndexMap<String, Tokens>,
+
+   /// The child's character spans; a child with none leaves the key out.
+   #[serde(default)]
+   pub spans: FieldSpans,
 }
 
 /// A document's source as merges read it back: everything but its vectors, with the
@@ -360,12 +379,24 @@ pub struct SourceRow {
    /// The document's access entries; a row of a document with none leaves the key out.
    #[serde(default)]
    pub entries: Vec<AccessEntry>,
+
+   /// The document's character spans; a row of a document with none leaves the key out.
+   #[serde(default)]
+   pub spans: FieldSpans,
 }
 
 fn deserialize_decimal_u64<'de, D: serde::Deserializer<'de>>(deserializer: D) -> std::result::Result<u64, D::Error> {
    let text = <String as serde::Deserialize>::deserialize(deserializer)?;
 
    text.parse::<u64>().map_err(serde::de::Error::custom)
+}
+
+/// Write a unit's spans as the next key of a source row, unless it has none.
+pub fn write_js_spans(spans: &FieldSpans, out: &mut String) {
+   if !spans.is_empty() {
+      write_js_key("spans", false, out);
+      spans.write_js_json(out);
+   }
 }
 
 impl JsJson for SourceChild {
@@ -381,6 +412,7 @@ impl JsJson for SourceChild {
 
       write_js_key("text", false, out);
       self.text.write_js_json(out);
+      write_js_spans(&self.spans, out);
       out.push('}');
    }
 }
@@ -409,6 +441,8 @@ impl JsJson for SourceRow {
          write_js_key("entries", false, out);
          self.entries.write_js_json(out);
       }
+
+      write_js_spans(&self.spans, out);
       out.push('}');
    }
 }

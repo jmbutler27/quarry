@@ -52,7 +52,41 @@ pub struct FilterInput {
    #[serde(default)]
    pub lte: Option<FilterBound>,
    #[serde(default)]
+   pub none_in_ranges: Option<Vec<RangeInput>>,
+   #[serde(default)]
    pub or_missing: Option<bool>,
+}
+
+/// One range of a `noneInRanges` filter.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct RangeInput {
+   #[serde(default)]
+   pub gt: Option<FilterBound>,
+   #[serde(default)]
+   pub gte: Option<FilterBound>,
+   #[serde(default)]
+   pub lt: Option<FilterBound>,
+   #[serde(default)]
+   pub lte: Option<FilterBound>,
+}
+
+impl RangeInput {
+   fn bound_inputs(&self) -> [&Option<FilterBound>; 4] {
+      [&self.gt, &self.gte, &self.lt, &self.lte]
+   }
+}
+
+impl FilterInput {
+   fn bound_inputs(&self) -> [&Option<FilterBound>; 4] {
+      [&self.gt, &self.gte, &self.lt, &self.lte]
+   }
+}
+
+impl FacetRangeInput {
+   fn bound_inputs(&self) -> [&Option<FilterBound>; 4] {
+      [&self.gt, &self.gte, &self.lt, &self.lte]
+   }
 }
 
 /// A facet as a request names it: a fast field, and for a keyword how many values to
@@ -78,6 +112,17 @@ pub struct CollapseInput {
 pub struct HighlightInput {
    #[serde(default)]
    pub fields: Option<Vec<String>>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct MatchDetailsInput {
+   #[serde(default)]
+   pub fields: Option<Vec<String>>,
+   #[serde(default)]
+   pub max_words: Option<f64>,
+   #[serde(default)]
+   pub rank_by: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -313,6 +358,8 @@ pub struct SearchRequest {
    #[serde(default)]
    pub highlight: Option<HighlightInput>,
    #[serde(default)]
+   pub match_details: Option<MatchDetailsInput>,
+   #[serde(default)]
    pub collapse: Option<CollapseInput>,
    #[serde(default)]
    pub claims: Option<Vec<Claim>>,
@@ -368,23 +415,29 @@ pub struct SearchRequest {
    pub repair: Option<RepairInput>,
    #[serde(default)]
    pub as_typed: bool,
+   #[serde(default)]
+   pub sort_all_matches: bool,
 }
 
 /// A request's filter. With `or_missing`, a document with no value in the field passes too.
+/// `NoneInRanges` excludes the documents whose value is in any of its ranges.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Filter {
    AnyOf { field: String, values: Vec<String>, or_missing: bool },
    NoneOf { field: String, values: Vec<String> },
    StartsWith { field: String, prefixes: Vec<String>, or_missing: bool },
    Range { field: String, bounds: Bounds, or_missing: bool },
+   NoneInRanges { field: String, ranges: Vec<Bounds> },
 }
 
 impl Filter {
    pub fn field(&self) -> &str {
       match self {
-         Filter::AnyOf { field, .. } | Filter::NoneOf { field, .. } | Filter::StartsWith { field, .. } | Filter::Range { field, .. } => {
-            field
-         }
+         Filter::AnyOf { field, .. }
+         | Filter::NoneOf { field, .. }
+         | Filter::StartsWith { field, .. }
+         | Filter::Range { field, .. }
+         | Filter::NoneInRanges { field, .. } => field,
       }
    }
 
@@ -392,7 +445,21 @@ impl Filter {
    pub fn passes_missing(&self) -> bool {
       match self {
          Filter::AnyOf { or_missing, .. } | Filter::StartsWith { or_missing, .. } | Filter::Range { or_missing, .. } => *or_missing,
-         Filter::NoneOf { .. } => true,
+         Filter::NoneOf { .. } | Filter::NoneInRanges { .. } => true,
+      }
+   }
+
+   /// Whether the filter tests a date or number value, not keywords.
+   pub fn is_numeric(&self) -> bool {
+      matches!(self, Filter::Range { .. } | Filter::NoneInRanges { .. })
+   }
+
+   /// Whether a date or number value passes the filter.
+   pub fn keeps_number(&self, value: f64) -> bool {
+      match self {
+         Filter::Range { bounds, .. } => bounds.contains(value),
+         Filter::NoneInRanges { ranges, .. } => !ranges.iter().any(|range| range.contains(value)),
+         _ => false,
       }
    }
 }
@@ -424,10 +491,14 @@ pub struct SortKey {
    pub descending: bool,
 }
 
-/// Where a sorted page starts: after the document with these sort values and this ID.
+/// Where a sorted page starts: after the document with these sort values, exact tier,
+/// score, tie-break values, and ID, which together give its place in the final order.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SearchAfter {
    pub values: Vec<Option<SortScalar>>,
+   pub tier: u32,
+   pub score: f64,
+   pub tie_values: Vec<Option<f64>>,
    pub id: String,
 }
 
@@ -669,6 +740,9 @@ pub struct NormalizedRequest {
    /// The text fields to report highlight positions in, when the request asks for them.
    pub highlight: Option<Vec<String>>,
 
+   /// What to measure of each returned hit's match, when the request asks for it.
+   pub match_details: Option<MatchDetails>,
+
    /// The fast keyword field whose values results are collapsed by, one result per value.
    pub collapse: Option<String>,
    pub claims: Vec<Claim>,
@@ -709,6 +783,10 @@ pub struct NormalizedRequest {
 
    /// Report what wildcards and repair would change, without changing the query.
    pub as_typed: bool,
+
+   /// Whether the sort orders every document that matches the words, not only those
+   /// within `depth`.
+   pub sort_all_matches: bool,
    pub k: usize,
    pub from: usize,
    pub depth: usize,
@@ -716,6 +794,78 @@ pub struct NormalizedRequest {
    /// How many documents the vector list keeps: at most `depth`, so a deep word list can
    /// run beside a shallow vector list.
    pub vector_depth: usize,
+}
+
+/// What a request's match details measure (docs/query.md#match-details).
+#[derive(Debug, Clone, PartialEq)]
+pub struct MatchDetails {
+   /// The text fields to measure.
+   pub fields: Vec<String>,
+
+   /// The most words the measures use, and the field variant whose weights rank them.
+   pub word_limit: Option<WordLimit>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct WordLimit {
+   pub max_words: usize,
+   pub field: String,
+   pub variant: String,
+}
+
+/// The most words match details can be limited to.
+pub const MAX_MATCH_DETAIL_WORDS: usize = 64;
+
+/// Resolve `matchDetails`: by default, the searched fields, then each extra word list's
+/// fields, each once.
+fn resolve_match_details(
+   request: &SearchRequest,
+   schema: &IndexSchema,
+   fields: &[String],
+   word_lists: &[WordList],
+   tokens: &Tokens,
+) -> Result<Option<MatchDetails>> {
+   let Some(input) = &request.match_details else {
+      return Ok(None);
+   };
+   let mut measured: Vec<String> = Vec::new();
+   let named =
+      input.fields.clone().unwrap_or_else(|| fields.iter().chain(word_lists.iter().flat_map(|list| &list.fields)).cloned().collect());
+
+   for field in named {
+      if !measured.contains(&field) {
+         measured.push(field);
+      }
+   }
+
+   if let Some(name) = measured.iter().find(|name| schema.as_text(name).is_none()) {
+      return Err(invalid(format!("matchDetails fields must be text fields: {name}")));
+   }
+
+   let word_limit = match (input.max_words, &input.rank_by) {
+      (None, None) => None,
+      (Some(max_words), Some(rank_by)) => Some(resolve_word_limit(max_words, rank_by, schema, tokens)?),
+      _ => return Err(invalid("matchDetails needs maxWords and rankBy together")),
+   };
+
+   Ok(Some(MatchDetails { fields: measured, word_limit }))
+}
+
+fn resolve_word_limit(max_words: f64, rank_by: &str, schema: &IndexSchema, tokens: &Tokens) -> Result<WordLimit> {
+   let is_known = |field: &str, variant: &str| schema.as_text(field).is_some_and(|text| text.variants.contains_key(variant));
+   let Some((field, variant)) = rank_by.rsplit_once('.').filter(|(field, variant)| is_known(field, variant)) else {
+      return Err(invalid(format!("matchDetails.rankBy must name a text field's variant as field.variant: {rank_by}")));
+   };
+
+   if max_words.fract() != 0.0 || !(1.0..=MAX_MATCH_DETAIL_WORDS as f64).contains(&max_words) {
+      return Err(invalid(format!("matchDetails.maxWords must be an integer from 1 to {MAX_MATCH_DETAIL_WORDS}")));
+   }
+
+   if !tokens.contains_key(variant) {
+      return Err(invalid(format!("matchDetails.rankBy names a variant the request sends no tokens for: {variant}")));
+   }
+
+   Ok(WordLimit { max_words: max_words as usize, field: field.to_string(), variant: variant.to_string() })
 }
 
 fn invalid(message: impl Into<String>) -> QuarryError {
@@ -987,6 +1137,11 @@ fn normalize_filter(filter: &FilterInput, schema: &IndexSchema) -> Result<Filter
    }
 
    let or_missing = filter.or_missing.unwrap_or(false);
+   let has_keyword_test = filter.any_of.is_some() || filter.none_of.is_some() || filter.starts_with.is_some();
+
+   if filter.none_in_ranges.is_some() && has_keyword_test {
+      return Err(invalid(format!("a noneInRanges filter takes no anyOf, noneOf, or startsWith: {}", filter.field)));
+   }
 
    if is_entry_field || matches!(field, Some(FieldDefinition::Keyword(_))) {
       return match (&filter.any_of, &filter.none_of, &filter.starts_with) {
@@ -1005,11 +1160,38 @@ fn normalize_filter(filter: &FilterInput, schema: &IndexSchema) -> Result<Filter
 
    let is_date = matches!(field, Some(FieldDefinition::Date(_)));
 
-   Ok(Filter::Range {
-      field: filter.field.clone(),
-      bounds: to_bounds([&filter.gt, &filter.gte, &filter.lt, &filter.lte], is_date)?,
-      or_missing,
-   })
+   if let Some(ranges) = &filter.none_in_ranges {
+      return normalize_excluded_ranges(filter, ranges, is_date, or_missing);
+   }
+
+   Ok(Filter::Range { field: filter.field.clone(), bounds: to_bounds(filter.bound_inputs(), is_date)?, or_missing })
+}
+
+/// The most ranges one `noneInRanges` filter may exclude. Each candidate document is
+/// tested against every range, so the cap bounds that work.
+const MAX_EXCLUDED_RANGES: usize = 100;
+
+fn normalize_excluded_ranges(filter: &FilterInput, ranges: &[RangeInput], is_date: bool, or_missing: bool) -> Result<Filter> {
+   let field = &filter.field;
+   if filter.bound_inputs().iter().any(|bound| bound.is_some()) {
+      return Err(invalid(format!("a noneInRanges filter takes its bounds in its ranges, not gt, gte, lt, or lte: {field}")));
+   }
+
+   if or_missing {
+      return Err(invalid(format!("a noneInRanges filter already passes a document with no value, so it takes no orMissing: {field}")));
+   }
+
+   if ranges.is_empty() || ranges.len() > MAX_EXCLUDED_RANGES {
+      return Err(invalid(format!("a noneInRanges filter takes from 1 to {MAX_EXCLUDED_RANGES} ranges: {field}")));
+   }
+
+   let bounds = ranges.iter().map(|range| to_bounds(range.bound_inputs(), is_date)).collect::<Result<Vec<_>>>()?;
+
+   if ranges.iter().any(|range| range.bound_inputs().iter().all(|bound| bound.is_none())) {
+      return Err(invalid(format!("each range of a noneInRanges filter needs a bound: {field}")));
+   }
+
+   Ok(Filter::NoneInRanges { field: field.clone(), ranges: bounds })
 }
 
 fn normalize_filters(filters: Option<&[FilterInput]>, schema: &IndexSchema) -> Result<Vec<Filter>> {
@@ -1066,7 +1248,7 @@ fn normalize_facet(facet: &FacetInput, schema: &IndexSchema) -> Result<Facet> {
 
    let ranges = inputs
       .iter()
-      .map(|range| Ok(FacetRange { key: range.key.clone(), bounds: to_bounds([&range.gt, &range.gte, &range.lt, &range.lte], is_date)? }))
+      .map(|range| Ok(FacetRange { key: range.key.clone(), bounds: to_bounds(range.bound_inputs(), is_date)? }))
       .collect::<Result<Vec<_>>>()?;
 
    Ok(Facet { field: field_name, column, is_entry_field: false, kind: FacetKind::Numbers { ranges } })
@@ -1100,7 +1282,7 @@ fn normalize_sort(request: &SearchRequest, schema: &IndexSchema) -> Result<Vec<S
 
 /// Read a `searchAfter` cursor: one value per sort key (a number for a date or number, a
 /// string for a keyword, null for a missing value), then the document ID.
-fn normalize_search_after(request: &SearchRequest, sort: &[SortKey], from: usize) -> Result<Option<SearchAfter>> {
+fn normalize_search_after(request: &SearchRequest, sort: &[SortKey], from: usize, schema: &IndexSchema) -> Result<Option<SearchAfter>> {
    let Some(values) = &request.search_after else {
       return Ok(None);
    };
@@ -1110,9 +1292,24 @@ fn normalize_search_after(request: &SearchRequest, sort: &[SortKey], from: usize
       return Err(invalid("searchAfter needs a sort, and takes no from"));
    }
 
-   let Some((serde_json::Value::String(id), keyed)) = values.split_last().filter(|(_, keyed)| keyed.len() == sort.len()) else {
-      return Err(invalid("searchAfter takes one value per sort field, then the document ID"));
+   let shape = "searchAfter takes a sorted hit's sort: a value per sort field, the tier, the score, a value per tie-break, then the ID";
+   let tie_breaks = schema.tie_break.len();
+   let Some((serde_json::Value::String(id), keyed)) = values.split_last().filter(|(_, keyed)| keyed.len() == sort.len() + 2 + tie_breaks)
+   else {
+      return Err(invalid(shape));
    };
+   let (keyed, rest) = keyed.split_at(sort.len());
+   let (Some(tier), Some(score)) = (rest[0].as_u64().and_then(|tier| u32::try_from(tier).ok()), rest[1].as_f64()) else {
+      return Err(invalid(shape));
+   };
+   let tie_values = rest[2..]
+      .iter()
+      .map(|value| match value {
+         serde_json::Value::Null => Ok(None),
+         serde_json::Value::Number(number) => Ok(number.as_f64()),
+         _ => Err(invalid(shape)),
+      })
+      .collect::<Result<Vec<_>>>()?;
 
    let values = sort
       .iter()
@@ -1125,7 +1322,7 @@ fn normalize_search_after(request: &SearchRequest, sort: &[SortKey], from: usize
       })
       .collect::<Result<Vec<_>>>()?;
 
-   Ok(Some(SearchAfter { values, id: id.clone() }))
+   Ok(Some(SearchAfter { values, tier, score, tie_values, id: id.clone() }))
 }
 
 fn normalize_facets(request: &SearchRequest, schema: &IndexSchema) -> Result<Vec<Facet>> {
@@ -1516,7 +1713,7 @@ pub fn normalize_request(request: &SearchRequest, schema: &IndexSchema) -> Resul
    let has_vectors = request.vectors.as_ref().is_some_and(|vectors| !vectors.is_empty());
 
    let sort = normalize_sort(request, schema)?;
-   let search_after = normalize_search_after(request, &sort, from)?;
+   let search_after = normalize_search_after(request, &sort, from, schema)?;
    let highlight = request.highlight.as_ref().map(|input| input.fields.clone().unwrap_or_else(|| fields.clone()));
 
    if let Some(name) = highlight.iter().flatten().find(|name| schema.as_text(name).is_none()) {
@@ -1541,6 +1738,10 @@ pub fn normalize_request(request: &SearchRequest, schema: &IndexSchema) -> Resul
    // through without repeating a group; it pages with from instead.
    if collapse.is_some() && search_after.is_some() && has_query {
       return Err(invalid("a query with tokens or a vector pages a collapsed result with from, not searchAfter"));
+   }
+
+   if request.sort_all_matches && (sort.is_empty() || request.tokens.is_none()) {
+      return Err(invalid("sortAllMatches needs a sort and tokens"));
    }
 
    if !sort.is_empty() && request.pins.as_ref().is_some_and(|pins| !pins.is_empty()) {
@@ -1615,6 +1816,7 @@ pub fn normalize_request(request: &SearchRequest, schema: &IndexSchema) -> Resul
       check_recency_rule(schema, rule).map_err(invalid)?;
    }
 
+   let match_details = resolve_match_details(request, schema, &fields, &word_lists, &tokens)?;
    let rule = request.recency.as_ref().or(defaults.recency.as_ref());
    let recency = rule.map(RecencyOptions::from_rule).or_else(|| schema.adjustments.recency.as_ref().map(RecencyOptions::from_adjustment));
    let prefix = resolve_prefix(request)?;
@@ -1633,6 +1835,7 @@ pub fn normalize_request(request: &SearchRequest, schema: &IndexSchema) -> Resul
       sort,
       search_after,
       highlight,
+      match_details,
       collapse,
       claims: request.claims.clone().unwrap_or_default(),
       phrase: resolve_phrase(request, schema),
@@ -1654,6 +1857,7 @@ pub fn normalize_request(request: &SearchRequest, schema: &IndexSchema) -> Resul
       prefix,
       repair,
       as_typed: request.as_typed,
+      sort_all_matches: request.sort_all_matches,
       k,
       from,
       depth,

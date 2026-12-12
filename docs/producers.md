@@ -234,6 +234,7 @@ refuses an operation that violates the [encoding table](#value-encoding) or the 
    * a vector of the wrong length or with a non-finite component;
    * tokens for a [pair variant](ranking.md#pair-terms);
    * a duplicate child key;
+   * [spans](#spans) that do not match their tokens;
    * an undeclared audience attribute;
    * more than 65,535 audiences;
    * an undeclared entry field;
@@ -636,6 +637,8 @@ The parts of an upsert:
    * **`audiences`** lists the audience records that can see the document (see
      [permissions](formats/permissions.md)). When the list is omitted or empty, the
      schema's `defaultVisibility` applies.
+   * **`spans`** (in a child, or at the top level for document-unit fields) holds the
+     character [spans](#spans) of text variants that keep spans.
    * **`entries`** lists the document's
      [access entries](formats/permissions.md#access-entries), when the schema declares
      `entryFields`. Each entry has `audiences`, as above, and `fields`, which maps an
@@ -754,6 +757,37 @@ An empty position is always `null`. An empty array (`[]`) is not an empty positi
 an invalid entry, and the library refuses it. `null` cannot be one of the alternatives in
 an array. A builder that does not know empty positions rejects a transaction that sends
 them, so upgrade the builders before the producers.
+
+### Spans
+
+A text variant with `spans` in the schema keeps a **character span** for each token
+position, so that [highlights](query.md#highlights) can give the text to mark. The
+producer analyzed the text, so it sends the spans. Quarry only stores and returns them.
+They count characters of the text that the producer analyzed, in a unit that the producer
+chooses.
+
+`spans` is keyed by field, then by variant, as the text fields are. It is at the top level
+for document-unit fields, and in each child for child-unit fields. Each value is an array
+parallel to the variant's token array: a `[start, end]` pair for a position that holds a
+token, and `null` for an empty position.
+
+```json
+"fields": { "title": { "baseline": [ "harbor", null, "ferry", null, "returns" ] } },
+"spans": { "title": { "baseline": [ [ 0, 6 ], null, [ 7, 12 ], null, [ 13, 20 ] ] } }
+```
+
+The rules are:
+
+   * The variant must keep spans, and the field must be in the same place (top level or
+     child) as its tokens.
+   * The array has one entry for each entry of the token array.
+   * An entry is `null` exactly where the position is empty.
+   * `start` and `end` are integers from 0 to 2,147,483,647, and `start` ≤ `end`.
+   * Spans are optional. A unit sent without them has highlights without spans.
+   * Spans for a list of only empty positions are dropped with the list.
+
+To turn on `spans` for a variant is a schema change, which needs a rebuild
+([schema](schema.md#which-changes-require-a-rebuild)).
 
 ## Quarantine
 

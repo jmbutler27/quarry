@@ -50,8 +50,8 @@ different between the two classes.
    * The BM25 constants (`k1` and `b`) and length normalization are included in each
      posting's precomputed [impact](formats/lexical.md#impacts).
    * Field kinds, units, and variants decide which posting spaces and columns exist.
-   * `positions`, `fast`, `indexed`, `stored`, the vector dimensions, and the permission
-     predicate and attributes decide which bytes are written.
+   * `positions`, `spans`, `fast`, `indexed`, `stored`, the vector dimensions, and the
+     permission predicate and attributes decide which bytes are written.
 
 A change to any of these parameters requires a rebuild of the index. Other search engines
 have the same contract for a change to a field mapping.
@@ -166,6 +166,7 @@ match `[a-z][a-z0-9_]*`. Names that begin with an underscore are reserved for th
 | `positions` | text variant | `true` to store [positions](formats/lexical.md#positions-bsps) for phrase rescoring; default `false` |
 | `wordCounts` | text variant | `true` to keep each document's count of distinct words (positions that hold the same alternatives are one word, and an [empty position](producers.md#empty-positions) is no word), which [field matching](ranking.md#field-matching) and [exact word lists](ranking.md#extra-word-lists) need; document-unit fields only; default `false` |
 | `valueGap` | text variant | With `wordCounts` and `positions`: a run of at least this many [empty positions](producers.md#empty-positions) ends one value of the field and starts the next, and each value keeps its own count of distinct words ([value spans](formats/fast-values.md#value-spans)); an integer from 1 to 1,000; none by default, which makes the whole field one value |
+| `spans` | text variant | With `positions`: `true` to keep the character [spans](producers.md#spans) that producers send, which [highlights](query.md#highlights) return; default `false` |
 | `exact` | text variant | `true` when the variant's tokens keep the searcher's own spelling, for [exact matching](ranking.md#exact-matching); default `false`. A variant name is exact in every field that declares it or in none, and a pair variant takes exactness from its source |
 | `pairsOf` | text variant | Makes this a [pair variant](ranking.md#pair-terms) whose tokens the builder derives from the named variant of the same field |
 | `commonShare` | pair variant | A token is a common word when it appears in more than this share of a segment's units; greater than 0 and less than 1; default 0.05 |

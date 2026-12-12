@@ -16,7 +16,8 @@ use serde_json::{Map, Number, Value};
 use crate::build::segment_writer::{SegmentChild, SegmentDocument, Tokens};
 use crate::errors::QuarryError;
 use crate::formats::permissions::{AccessEntry, Audience, AudienceAttribute};
-use crate::formats::token_position::{has_no_tokens, TokenList, MAX_ALTERNATIVES};
+use crate::formats::spans::{FieldSpans, Span, SpanList, MAX_SPAN_OFFSET};
+use crate::formats::token_position::{has_no_tokens, TokenList, TokenPosition, MAX_ALTERNATIVES};
 use crate::ids::ksuid::is_ksuid;
 use crate::schema::index_schema::{AttributeKind, FieldDefinition, IndexSchema, PermissionField, Unit, Variant};
 use crate::synonyms::compile::is_synonym_set_hash;
@@ -147,6 +148,9 @@ pub struct Child {
    /// Child-unit text fields: field, then each variant's tokens in order.
    pub fields: IndexMap<String, Tokens>,
    pub vectors: IndexMap<String, Vec<f32>>,
+
+   /// Child-unit text fields' character spans: field, then variant, then one per position.
+   pub spans: FieldSpans,
 }
 
 /// A whole document, as an upsert carries it (docs/producers.md#operations).
@@ -164,6 +168,10 @@ pub struct Document {
    /// The document's access entries, when the schema declares entry fields; the document
    /// then holds no audiences of its own.
    pub entries: Vec<AccessEntry>,
+
+   /// Document-unit text fields' character spans: field, then variant, then one per
+   /// position (docs/producers.md#spans).
+   pub spans: FieldSpans,
 }
 
 impl Document {
@@ -229,6 +237,10 @@ fn encode_tokens(tokens: &Tokens) -> Value {
    serde_json::to_value(tokens).expect("tokens always serialize")
 }
 
+fn encode_spans(spans: &FieldSpans) -> Value {
+   serde_json::to_value(spans).expect("spans always serialize")
+}
+
 fn encode_child(child: &Child) -> Value {
    let mut object = Map::new();
 
@@ -246,6 +258,10 @@ fn encode_child(child: &Child) -> Value {
 
    if !child.vectors.is_empty() {
       object.insert("vectors".to_string(), encode_vectors(&child.vectors));
+   }
+
+   if !child.spans.is_empty() {
+      object.insert("spans".to_string(), encode_spans(&child.spans));
    }
 
    Value::Object(object)
@@ -281,6 +297,10 @@ pub fn encode_upsert(document: &Document, version: u64) -> Value {
 
    if !document.children.is_empty() {
       object.insert("children".to_string(), Value::Array(document.children.iter().map(encode_child).collect()));
+   }
+
+   if !document.spans.is_empty() {
+      object.insert("spans".to_string(), encode_spans(&document.spans));
    }
 
    if !document.stored.is_empty() {
@@ -529,7 +549,8 @@ impl<'a> ShapeCheck<'a> {
       self.string(child_path(&path, PathSegment::Key("anchor")), object.get("anchor"), false, false);
       self.record(child_path(&path, PathSegment::Key("fields")), object.get("fields"), None);
       self.record(child_path(&path, PathSegment::Key("vectors")), object.get("vectors"), Some(ShapeCheck::string_entry));
-      self.unrecognized(path, object, &["key", "anchor", "fields", "vectors"]);
+      self.record(child_path(&path, PathSegment::Key("spans")), object.get("spans"), None);
+      self.unrecognized(path, object, &["key", "anchor", "fields", "vectors", "spans"]);
    }
 
    fn string_entry(&mut self, path: Vec<PathSegment<'a>>, value: &'a Value) {
@@ -608,7 +629,7 @@ impl<'a> ShapeCheck<'a> {
          return self.unrecognized(vec![], object, &["id", "op", "version"]);
       }
 
-      self.upsert_body(object, &["id", "op", "version", "fields", "vectors", "children", "stored", "audiences", "entries"]);
+      self.upsert_body(object, &["id", "op", "version", "fields", "vectors", "children", "stored", "audiences", "entries", "spans"]);
    }
 
    /// Check a document: an upsert without its `op` and `version`.
@@ -618,7 +639,7 @@ impl<'a> ShapeCheck<'a> {
       };
 
       self.string(vec![PathSegment::Key("id")], object.get("id"), true, true);
-      self.upsert_body(object, &["id", "fields", "vectors", "children", "stored", "audiences", "entries"]);
+      self.upsert_body(object, &["id", "fields", "vectors", "children", "stored", "audiences", "entries", "spans"]);
    }
 
    /// Check what an upsert carries besides its ID and version; `known` lists every key the
@@ -636,6 +657,7 @@ impl<'a> ShapeCheck<'a> {
       }
 
       self.record(vec![PathSegment::Key("stored")], object.get("stored"), None);
+      self.record(vec![PathSegment::Key("spans")], object.get("spans"), None);
 
       self.audiences(vec![PathSegment::Key("audiences")], object.get("audiences"));
 
@@ -939,6 +961,75 @@ fn parse_vectors(vectors: Option<&Value>, schema: &IndexSchema, unit: Unit, line
    Ok(result)
 }
 
+/// Read a unit's spans and check them against its tokens: one per position of a variant
+/// that keeps spans, `null` exactly where the position is empty (docs/producers.md#spans).
+fn parse_spans(
+   value: Option<&Value>,
+   text: &IndexMap<String, Tokens>,
+   schema: &IndexSchema,
+   unit: Unit,
+   line: Option<u64>,
+) -> FormatResult<FieldSpans> {
+   let mut result = FieldSpans::new();
+
+   for (name, variants) in value.and_then(Value::as_object).into_iter().flatten() {
+      let Some(field) = schema.fields.get(name).and_then(FieldDefinition::as_text).filter(|field| field.unit == unit) else {
+         return fail(format!("spans name an unknown or misplaced text field: {name}"), line);
+      };
+      let Some(variants) = variants.as_object() else {
+         return fail(format!("spans.{name} must be an object of span arrays keyed by variant"), line);
+      };
+      let mut field_spans = IndexMap::new();
+
+      for (variant, list) in variants {
+         let place = format!("spans.{name}.{variant}");
+
+         if !field.variants.get(variant).is_some_and(|declared| declared.spans) {
+            return fail(format!("{place} names a variant that does not keep spans"), line);
+         }
+
+         let Ok(spans) = SpanList::deserialize(list) else {
+            return fail(format!("{place} must be an array of [start, end] pairs of integers, or null"), line);
+         };
+         let tokens = text.get(name).and_then(|tokens| tokens.get(variant)).map_or(&[][..], Vec::as_slice);
+
+         // A list of only empty positions holds no token, the same as an empty list.
+         if tokens.is_empty() && spans.iter().all(Option::is_none) {
+            continue;
+         }
+
+         if spans.len() != tokens.len() {
+            return fail(format!("{place} has {} spans for {} token positions", spans.len(), tokens.len()), line);
+         }
+
+         check_spans(&place, tokens, &spans, line)?;
+         field_spans.insert(variant.clone(), spans);
+      }
+
+      if !field_spans.is_empty() {
+         result.insert(name.clone(), field_spans);
+      }
+   }
+
+   Ok(result)
+}
+
+fn check_spans(place: &str, tokens: &[TokenPosition], spans: &[Span], line: Option<u64>) -> FormatResult<()> {
+   for (index, (token, span)) in tokens.iter().zip(spans).enumerate() {
+      match (token.is_empty(), span) {
+         (true, None) => {}
+         (true, Some(_)) => return fail(format!("{place}[{index}] must be null, because its position is empty"), line),
+         (false, None) => return fail(format!("{place}[{index}] must be a span, because its position holds a token"), line),
+         (false, Some([start, end])) if start > end || *end > MAX_SPAN_OFFSET => {
+            return fail(format!("{place}[{index}] must have start <= end, and end at most {MAX_SPAN_OFFSET}"), line);
+         }
+         (false, Some(_)) => {}
+      }
+   }
+
+   Ok(())
+}
+
 fn parse_children(children: Option<&Value>, schema: &IndexSchema, line: Option<u64>) -> FormatResult<Vec<SegmentChild>> {
    let mut keys: HashSet<&str> = HashSet::new();
    let mut parsed = Vec::new();
@@ -960,10 +1051,13 @@ fn parse_children(children: Option<&Value>, schema: &IndexSchema, line: Option<u
          text.insert(name.clone(), parse_tokens(value, &field.variants, name, line)?);
       }
 
+      let spans = parse_spans(child.get("spans"), &text, schema, Unit::Child, line)?;
+
       parsed.push(SegmentChild {
          key: key.to_string(),
          anchor: child.get("anchor").and_then(Value::as_str).map(str::to_string),
          text,
+         spans,
          vectors: parse_vectors(child.get("vectors"), schema, Unit::Child, line)?,
          ..SegmentChild::default()
       });
@@ -1096,6 +1190,7 @@ pub fn parse_operation(value: &Value, schema: &IndexSchema, line: Option<u64>) -
 
    document.vectors = parse_vectors(value.get("vectors"), schema, Unit::Document, line)?;
    document.children = parse_children(value.get("children"), schema, line)?;
+   document.spans = parse_spans(value.get("spans"), &document.text, schema, Unit::Document, line)?;
    document.stored = value.get("stored").and_then(Value::as_object).cloned().unwrap_or_default();
    document.audiences = parse_audiences(value.get("audiences"), schema, line)?;
    document.entries = parse_entries(value.get("entries"), schema, line)?;
@@ -1166,7 +1261,16 @@ fn decode_json_child(child: &Value) -> FormatResult<Child> {
       anchor: child.get("anchor").and_then(Value::as_str).map(str::to_string),
       fields,
       vectors: decode_json_vectors(child.get("vectors"))?,
+      spans: decode_json_spans(child.get("spans"))?,
    })
+}
+
+fn decode_json_spans(spans: Option<&Value>) -> FormatResult<FieldSpans> {
+   let Some(spans) = spans else {
+      return Ok(FieldSpans::new());
+   };
+
+   FieldSpans::deserialize(spans).or_else(|_| fail("spans must be an object of [start, end] arrays keyed by field and variant", None))
 }
 
 impl Document {
@@ -1201,6 +1305,7 @@ impl Document {
          stored: value.get("stored").and_then(Value::as_object).cloned().unwrap_or_default(),
          audiences: audiences.map_err(|err| QuarryError::InvalidRequest(format!("invalid audiences: {err}")))?,
          entries: entries.map_err(|err| QuarryError::InvalidRequest(format!("invalid entries: {err}")))?,
+         spans: decode_json_spans(value.get("spans"))?,
       })
    }
 }

@@ -96,6 +96,7 @@ type, the flags are 0.
 | `BSMB` | Segment metadata | Sections | [Segment metadata](#segment-metadata) below |
 | `BSRO` | Row group offsets | Row groups | [Document store](document-store.md#row-group-offsets-bsro) |
 | `BSWL` | Word list | Variants | [Word lists](word-list.md) |
+| `BSSN` | Span group | Units in the group | [Document store](document-store.md#spans-bssn) |
 
 The header applies only to the formats in this table. A file in an established external
 format keeps that format unchanged and has no Quarry header:
@@ -127,6 +128,8 @@ segment:
    * `aud/entries.bin`, the [entry map](permissions.md#access-entries), in an index that
      has access entries
    * `doc/offsets.bin`, the [row group offsets](document-store.md#row-group-offsets-bsro)
+   * `doc/span-offsets.bin` and `doc/child-span-offsets.bin`, the offsets of the
+     [span groups](document-store.md#spans-bssn)
    * every `vec/{field}/partitions.bin`, the
      [partition directories](vectors.md#partition-directory-bsvp)
 

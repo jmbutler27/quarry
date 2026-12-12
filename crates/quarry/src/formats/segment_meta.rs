@@ -15,9 +15,9 @@ use crate::manifest::segment_entry::SegmentKind;
 
 /// Whether a segment object belongs in the segment's metadata bundle: a delta segment's
 /// dictionary index, the child map, the audience strings and permission index, the row
-/// group offsets, and vector partition directories. A base segment's dictionary index
-/// stays its own object, because queries use the epoch's shared dictionary instead and
-/// only the builder reads it.
+/// group and span group offsets, and vector partition directories. A base segment's
+/// dictionary index stays its own object, because queries use the epoch's shared
+/// dictionary instead and only the builder reads it.
 pub fn is_meta_section(relative_key: &str, kind: SegmentKind) -> bool {
    let is_partition_directory = relative_key
       .strip_prefix("vec/")
@@ -30,6 +30,8 @@ pub fn is_meta_section(relative_key: &str, kind: SegmentKind) -> bool {
       || relative_key == "aud/entries.bin"
       || relative_key == "aud/index.bin"
       || relative_key == "doc/offsets.bin"
+      || relative_key == "doc/span-offsets.bin"
+      || relative_key == "doc/child-span-offsets.bin"
       || is_partition_directory
 }
 

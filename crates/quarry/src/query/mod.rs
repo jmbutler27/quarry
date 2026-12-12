@@ -8,6 +8,7 @@ pub mod highlight;
 pub mod idf;
 pub mod keyword_match;
 pub mod lexical;
+pub mod match_details;
 pub mod maxscore;
 pub mod phrase;
 pub mod posting_ranges;

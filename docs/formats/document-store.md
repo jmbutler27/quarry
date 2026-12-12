@@ -45,7 +45,8 @@ not read or decompress them again.
 By design, the store holds only what the schema lists as `stored`. That is usually a
 bounded excerpt, not the full text of the document. The caller renders highlights. The
 caller analyzed the text, so it can map the token positions that the
-[highlights](../query.md#highlights) of a query report back to its own text and mark them.
+[highlights](../query.md#highlights) of a query report back to its own text and mark them,
+or it can send the [spans](#spans-bssn) of the positions, which highlights then return.
 Anything that needs the full text of a document belongs to the systems that the content
 came from.
 
@@ -128,6 +129,7 @@ holds:
 | `children` | Each child's `key`, optional `anchor`, and `text` (child-unit text fields), in child-index order |
 | `stored` | The operation's `stored` object |
 | `audiences` | The operation's audiences, with `anyOf` values deduplicated |
+| `spans` | The document's [spans](#spans-bssn) as the producer sent them: field, then variant, then the array; omitted when it has none. Each child also has its own `spans` |
 
 Source rows do not hold vectors, by design. A merge copies the sign signature and the int8
 rescore components of each vector row from the old segment, through its
@@ -135,6 +137,45 @@ rescore components of each vector row from the old segment, through its
 never on the other data of the corpus, so the copy is exact. Full-precision vectors would
 use 4 bytes per dimension per row (4,096 bytes for a 1,024-dimension vector). That is many
 times the size of the rows that the index uses.
+
+## Spans (BSSN)
+
+A text variant with `spans` keeps the character span of each token position that the
+producer sent ([spans](../producers.md#spans)). Only [highlights](../query.md#highlights)
+read them, for the returned page. Spans are not in the display rows, because the spans of
+a document with many children are many times the size of its row, and every query reads
+rows.
+
+A segment has one span store for document-unit fields and one for child-unit fields, each
+when the schema keeps spans for any field of that unit. The `spans` and `childSpans` keys
+of the segment entry name them ([manifest](manifest.md#segment-entries)):
+
+| Store | Units, in order | Data | Offsets |
+| --- | --- | --- | --- |
+| Document-unit fields | Documents, by ordinal | `doc/spans.bin` | `doc/span-offsets.bin` |
+| Child-unit fields | Children, by [child ordinal](README.md#ordinals) | `doc/child-spans.bin` | `doc/child-span-offsets.bin` |
+
+Units are packed into groups of `unitsPerGroup` (128). Every group of a store is in its
+data object, one after the other. The offsets object has the layout of the
+[row group offsets](#row-group-offsets-bsro), and it is bundled into the
+[segment metadata](README.md#segment-metadata). Group *i* holds units *i* ×
+`unitsPerGroup` up to the next group. Thus a highlight reads one group for its document,
+or one for its best child, and never more than one group, however many children the
+document has.
+
+Each group is a `BSSN` file: the [file header](README.md#file-header), format version 1
+(record count = units in the group), then each unit in order. A unit holds one list for
+each entry of the store's `fields`, in that order. A list is:
+
+| Item | Type | Meaning |
+| --- | --- | --- |
+| Count | varint | The spans in the list: the length of the token array, or 0 when the unit has none |
+| For each span: length | varint | `end` − `start` + 1, or 0 for an empty position, which has no start |
+| For each span: start | zigzag varint | `start` minus the previous span's `start` in the list (0 before the first), when the length is not 0 |
+
+A zigzag varint holds the signed delta *d* as the unsigned varint
+(*d* << 1) ^ (*d* >> 63). Spans can overlap or go back, so a delta can be negative. A
+reader rejects a span outside 0 to 2,147,483,647.
 
 ## Document ID map (BSIM)
 

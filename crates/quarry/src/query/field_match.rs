@@ -17,7 +17,7 @@ use crate::schema::index_schema::IndexSchema;
 
 /// The share of words a query and a field have in common, counting both: twice the shared
 /// words over the two sets' sizes.
-fn get_similarity(shared: usize, query_words: usize, field_words: usize) -> f64 {
+pub(crate) fn get_similarity(shared: usize, query_words: usize, field_words: usize) -> f64 {
    if query_words == 0 || field_words == 0 {
       return 0.0;
    }

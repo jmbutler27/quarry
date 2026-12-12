@@ -19,8 +19,8 @@ use crate::errors::{QuarryError, Result};
 use crate::formats::byte_writer::ByteWriter;
 use crate::formats::crc64nvme::crc64nvme_base64;
 use crate::formats::document_store::{
-   build_document_row, encode_child_map, encode_id_map, encode_row_group, get_id_hash, ChildReference, IDMapEntry, MAX_ROWS_PER_GROUP,
-   ROWS_PER_GROUP,
+   build_document_row, encode_child_map, encode_group_offsets, encode_id_map, encode_row_group, get_id_hash, write_js_spans,
+   ChildReference, IDMapEntry, MAX_ROWS_PER_GROUP, ROWS_PER_GROUP,
 };
 use crate::formats::fast_values::{
    encode_date_column, encode_keyword_column, encode_number_column, encode_u32_list_column, get_row_count_column, get_value_span_column,
@@ -36,6 +36,7 @@ use crate::formats::lexical::postings::{encode_posting_list, Posting, POSTINGS_P
 use crate::formats::lexical::term_key::{get_keyword_variant, get_term_key};
 use crate::formats::permissions::{build_string_table, encode_permission_index, encode_string_table, AccessEntry, AttributeSpec, Audience};
 use crate::formats::segment_meta::{encode_segment_meta, is_meta_section};
+use crate::formats::spans::{encode_span_group, get_span_field_name, FieldSpans, SpanList, UNITS_PER_GROUP as SPAN_UNITS_PER_GROUP};
 use crate::formats::token_position::{get_field_length, list_distinct_words, list_value_spans, TokenPosition};
 use crate::formats::vectors::{
    build_partitions, encode_partition_directory, encode_rescore_matrix, encode_row_map, encode_signature_matrix, get_signature,
@@ -44,7 +45,7 @@ use crate::formats::vectors::{
 use crate::formats::word_list::encode_word_list;
 use crate::js_math::js_max;
 use crate::manifest::segment_entry::{
-   AudiencesRef, DictionaryRef, DocstoreRef, FieldStats, ObjectRecord, SegmentEntry, SegmentKind, VectorFieldRecord,
+   AudiencesRef, DictionaryRef, DocstoreRef, FieldStats, ObjectRecord, SegmentEntry, SegmentKind, SpansRef, VectorFieldRecord,
 };
 use crate::query::segment_state::SegmentState;
 
@@ -85,6 +86,10 @@ pub struct SegmentDocument {
 
    /// The document's access entries, when the schema declares entry fields.
    pub entries: Vec<AccessEntry>,
+
+   /// Document-unit text fields' character spans: field, then variant, then one per
+   /// position.
+   pub spans: FieldSpans,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -94,6 +99,7 @@ pub struct SegmentChild {
    pub text: IndexMap<String, Tokens>,
    pub vectors: IndexMap<String, Vec<f32>>,
    pub vector_rows: IndexMap<String, EncodedVectorRow>,
+   pub spans: FieldSpans,
 }
 
 /// A vector row as stored: its sign signature and int8 rescore components. Both depend
@@ -803,6 +809,22 @@ pub async fn write_segment(documents: &[SegmentDocument], options: &SegmentWrite
    let fast = write_fast_columns(documents, schema, &mut files)?;
    let vectors = write_vector_fields(documents, options, &mut files)?;
    let docstore = write_row_groups(documents, schema, &mut files)?;
+   let spans = write_span_store(
+      schema,
+      Unit::Document,
+      documents.iter().map(|document| &document.spans),
+      "doc/spans.bin",
+      "doc/span-offsets.bin",
+      &mut files,
+   );
+   let child_spans = write_span_store(
+      schema,
+      Unit::Child,
+      documents.iter().flat_map(|document| document.children.iter().map(|child| &child.spans)),
+      "doc/child-spans.bin",
+      "doc/child-span-offsets.bin",
+      &mut files,
+   );
    let source = SourceRef { row_groups: write_source_groups(documents, &mut files)? };
 
    let mut entry = SegmentEntry {
@@ -825,6 +847,8 @@ pub async fn write_segment(documents: &[SegmentDocument], options: &SegmentWrite
       audiences: None,
       pair_words: None,
       words: None,
+      spans,
+      child_spans,
       objects: IndexMap::new(),
    };
 
@@ -1342,22 +1366,54 @@ fn write_row_groups(documents: &[SegmentDocument], schema: &IndexSchema, files: 
 
    // Every group shares one file, found through offsets in the segment's metadata, so a
    // segment has two document store objects however many groups it holds.
-   let mut offsets = ByteWriter::with_capacity(HEADER_SIZE + (4 * (groups.len() + 1)));
-   let mut offset = 0u32;
-
-   write_header(&mut offsets, Magic::RowGroupOffsets, groups.len() as u32, 0);
-
-   for group in &groups {
-      offsets.write_u32(offset);
-      offset += group.len() as u32;
-   }
-   offsets.write_u32(offset);
-
    Ok(DocstoreRef {
       rows_per_group: ROWS_PER_GROUP as u32,
       groups: groups.len() as u32,
       rows: files.add("doc/rows.bin", concat_bytes(&groups)),
-      offsets: files.add("doc/offsets.bin", offsets.into_bytes()),
+      offsets: files.add("doc/offsets.bin", encode_group_offsets(&groups)),
+   })
+}
+
+/// Write one unit kind's spans, as row groups are written, when the schema keeps spans
+/// for any of its text fields. `units` gives each unit's spans in ordinal order.
+fn write_span_store<'a>(
+   schema: &IndexSchema,
+   unit: Unit,
+   units: impl Iterator<Item = &'a FieldSpans>,
+   data: &str,
+   offsets: &str,
+   files: &mut Files,
+) -> Option<SpansRef> {
+   let fields: Vec<(&String, &String)> = schema
+      .fields
+      .iter()
+      .filter_map(|(name, field)| field.as_text().filter(|text| text.unit == unit).map(|text| (name, text)))
+      .flat_map(|(name, text)| text.variants.iter().filter(|(_, variant)| variant.spans).map(move |(variant, _)| (name, variant)))
+      .collect();
+
+   if fields.is_empty() {
+      return None;
+   }
+
+   let units: Vec<&FieldSpans> = units.collect();
+   let groups: Vec<Vec<u8>> = units
+      .chunks(SPAN_UNITS_PER_GROUP)
+      .map(|chunk| {
+         let lists: Vec<Vec<Option<&SpanList>>> = chunk
+            .iter()
+            .map(|spans| fields.iter().map(|(name, variant)| spans.get(*name).and_then(|variants| variants.get(*variant))).collect())
+            .collect();
+
+         encode_span_group(&lists)
+      })
+      .collect();
+
+   Some(SpansRef {
+      units_per_group: SPAN_UNITS_PER_GROUP as u32,
+      groups: groups.len() as u32,
+      fields: fields.iter().map(|(name, variant)| get_span_field_name(name, variant)).collect(),
+      data: files.add(data, concat_bytes(&groups)),
+      offsets: files.add(offsets, encode_group_offsets(&groups)),
    })
 }
 
@@ -1397,6 +1453,7 @@ impl JsJson for SourceRowView<'_> {
 
          out.push_str(",\"text\":");
          child.text.write_js_json(out);
+         write_js_spans(&child.spans, out);
          out.push('}');
       }
 
@@ -1410,6 +1467,7 @@ impl JsJson for SourceRowView<'_> {
          document.entries.write_js_json(out);
       }
 
+      write_js_spans(&document.spans, out);
       out.push('}');
    }
 }

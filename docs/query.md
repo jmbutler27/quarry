@@ -606,9 +606,11 @@ into a vector.
 | `filters` | Conditions every returned document must meet, combined with AND. A filter with `orMissing: true` also passes a document with no value in its field | None |
 | `facets` | Fast fields to count the candidates by; see [facets](#facets) | None |
 | `sort` | Fast fields to order results by, each `field` with an `order` of `asc` (the default) or `desc`; see [sort](#sort) | Score order |
+| `sortAllMatches` | With a `sort` and `tokens`: `true` to sort every document that matches the words, not only the best within `depth` ([Sort](#sort)) | `false` |
 | `searchAfter` | A sorted page's cursor: the `sort` of the last hit of the previous page ([Sort](#sort)) | None |
 | `collapse` | `{ "field": ... }`, a fast keyword field: return one result per value of it ([Collapse](#collapse)) | None |
 | `highlight` | `{}`, or `{ "fields": [...] }` naming text fields: report where each returned hit holds the query's words ([Highlights](#highlights)) | No highlights; with `{}`, the searched `fields` |
+| `matchDetails` | `{}`, or an object with `fields` (text fields), and `maxWords` (1 to 64) with `rankBy` (a `field.variant`): measure how each returned hit matches the query's words ([Match details](#match-details)) | No details; with `{}`, the searched `fields` then the fields of each `wordLists` entry, and every word |
 | `claims` | The caller's permission claims ([Permissions](formats/permissions.md)) | None |
 | `phrase.enabled` | Whether to run the phrase rescore | `queryDefaults.phraseEnabled`, `true` by default |
 | `phrase.window` | How many top fused candidates the phrase rescore examines | `queryDefaults.rescoreWindow` |
@@ -714,9 +716,16 @@ The engine never clamps or ignores an out-of-range value.
      to a string passes. The comparison is by bytes. Thus, to match a path and everything
      below it, end the string with the path separator. A `date` or `number` field takes
      any of `gt`, `gte`, `lt`, and `lte`. Dates are ISO 8601 as in upsert operations
-     ([Producers](producers.md)). A document with no value fails an `anyOf`, `startsWith`,
-     or range filter, unless the filter has `orMissing: true`. A `noneOf` filter already
-     passes such a document, so it takes no `orMissing`. A filter can also name an entry
+     ([Producers](producers.md)). It can take `noneInRanges` instead: from 1 to 100
+     ranges, each with at least one of `gt`, `gte`, `lt`, and `lte`, and a document passes
+     when its value is in none of them. For example, the ranges
+     `[ { "gte": 10, "lte": 20 }, { "gte": 40, "lte": 40 } ]` keep every document whose
+     value is not from 10 to 20 and not 40. A document with no
+     value fails an `anyOf`, `startsWith`, or range filter, unless the filter has
+     `orMissing: true`. A `noneOf` or `noneInRanges` filter already passes such a
+     document, so it takes no `orMissing`. A filter has the same language wherever filters
+     apply: the request's `filters`, and the `filters` of a `vectors` entry and of a
+     `wordLists` entry. A filter can also name an entry
      field, with the keyword tests. The engine tests such a filter on each access entry of
      a document, together with the claims
      ([Permissions](formats/permissions.md#access-entries)).
@@ -847,6 +856,24 @@ instead, as "newest first" or "by title" does:
    * **With words or a vector**, the sort orders the candidates of the request. These are
      the documents that its retrieval lists found within `depth`. Thus the sort orders the
      best matches, not every document that holds a query word.
+   * **Every match.** With `sortAllMatches`, the word list keeps every document that
+     matches the request's words, after filters, word rules, and permissions, whatever
+     the `depth`. The sort then orders all of them, as a browse orders every eligible
+     document, and a caller can page through all of them with `searchAfter`. Ties keep
+     score order, as above. The other lists, such as a vector list or an
+     [extra word list](ranking.md#extra-word-lists), still add their own candidates within
+     their own depths. `candidates` and facets count every match. Every match gets its
+     [phrase](ranking.md#phrase-rescore) and [field match](ranking.md#field-matching)
+     bonuses, not only the first `phrase.window`, so its score is the same on every page.
+     The exact list of the `exactFirst` and `exactWordsFirst`
+     [match modes](ranking.md#exact-words-first) keeps every match too.
+   * **The cost of every match.** The cost increases with the number of matching
+     documents: the word list reads every posting list of the query whole and scores each
+     match, with no pruning, and the sort reads the sort values of each match and gives
+     each one its bonuses. A cursor keeps no state, so every page pays this whole cost
+     again: to page through N matches at `k` per page costs about N / `k` times the cost
+     of one page. A page after a cursor also reads the ID of each match that ties with the
+     cursor on every value of the final order, which is rare when the score differs.
    * **With neither**, the request browses: every eligible document is a candidate, after
      filters, word rules, and permissions, with a score of 0. A browse reads the sort
      columns of each segment whole and checks the eligibility of every document. Thus its
@@ -854,20 +881,26 @@ instead, as "newest first" or "by title" does:
      count every eligible document.
    * **Pins** place documents in score order, so a sorted request takes no pins.
 
-Each hit of a sorted request contains `sort`: its value for each key (`null` for a missing
-value), then its ID. When the caller sends that array back as `searchAfter`, the engine
-returns the hits that follow it. Thus a caller can page through any number of results with
-`k` per page and no `from`:
+Each hit of a sorted request contains `sort`: its place in the
+[final order](ranking.md#final-order-pins-and-paging). That is its value for each key
+(`null` for a missing value), its exact tier, its score, its value for each tie-break of
+the schema (`null` for a missing value), then its ID. When the caller sends that array
+back as `searchAfter`, the engine returns the hits that follow it in the final order, so
+documents that tie on the sort keys resume in score order. Thus a caller can page through
+any number of results with `k` per page and no `from`:
 
 ```jsonc
 "sort": [ { "field": "published", "order": "desc" } ],
-"searchAfter": [ 1735689600000, "doc-1182" ],
+"searchAfter": [ 1735689600000, 0, 0.0161, "doc-1182" ],
 "k": 20
 ```
 
-A cursor needs no server state, because the order is total and the caller pins the epoch
-([Pinned epochs](#pinned-epochs)). `searchAfter` needs a `sort` and takes no `from` and no
-pins. On every page, the `candidates` and facets of the response describe the whole
+The score must be the same on every page, so the phrase, field match, and recency bonuses
+apply before the cursor: the phrase window is the first `phrase.window` candidates of the
+whole order, not those after the cursor. A cursor needs no server state, because the
+order is total and the caller pins the epoch ([Pinned epochs](#pinned-epochs)). Treat the
+array as opaque: send it back as it came. `searchAfter` needs a `sort` and takes no `from`
+and no pins. On every page, the `candidates` and facets of the response describe the whole
 result, not only what follows the cursor.
 
 ### Collapse
@@ -906,8 +939,8 @@ contains `highlights`, one entry per field variant that holds a query word:
 
 ```json
 "highlights": [
-   { "field": "body", "variant": "exact", "child": 3, "positions": [ 12, 13, 40 ] },
-   { "field": "title", "variant": "exact", "positions": [ 0 ] }
+   { "field": "body", "variant": "exact", "child": 3, "positions": [ 12, 13, 40 ], "words": [ 0, 1, 0 ] },
+   { "field": "title", "variant": "exact", "positions": [ 0 ], "words": [ 1 ] }
 ]
 ```
 
@@ -916,17 +949,125 @@ contains `highlights`, one entry per field variant that holds a query word:
      [empty positions](producers.md#empty-positions) as the producer sent them. The
      producer analyzed the text. Thus the caller maps each position back to the span of
      text that it came from, and marks that span.
-   * **Words** are the tokens of the request for the variant, with any one-word synonym
-     that expanded them ([Synonyms](synonyms.md)). A position that holds any alternative
-     of a word counts.
+   * **Query words** are the tokens of the request for the variant, with any one-word
+     synonym that expanded them ([Synonyms](synonyms.md)). A position that holds any
+     alternative of a word counts.
+   * **`words`** is parallel to `positions`. Each value is the index, in the request's
+     `tokens[variant]` array, of the token that matched at that position. A match through
+     an alternative or a synonym gives the index of the request token that it came from.
+     The indexes are those of the request as sent: when [repair](#wildcards-and-repair)
+     replaces a word with several, each of them gives the index of the replaced word.
+     When more than one request token matches a position, the value is the lowest index.
+     Thus a request token that repeats an earlier one is never named. For example, a
+     title "Harbor Ferry Returns", sent as `["harbor", null, "ferry", null, "returns"]`,
+     and a request with `tokens.exact` = `["ferry", null, "to", null, "the", null,
+     "harbor"]`, give `"positions": [0, 2]` and `"words": [6, 0]`.
    * **Variants** count only when they keep `positions` and the request sends tokens for
      them. A pair variant keeps no positions.
+   * **`spans`** is parallel to `positions`, when the variant keeps
+     [spans](producers.md#spans) and the producer sent them for the unit: the
+     `[start, end]` of each position, as the producer sent it. Otherwise the entry has no
+     `spans`.
    * **Child-unit fields** report only the best child of the hit, as `child`. `child` is
      the index of that child within the document, and it is the same child that
      `bestChild` names. A hit with no best child reports no child-unit field.
    * **Cost.** Highlights read positions for the returned page only, and phrase rescoring
      has often read them already. A field with no positions has no entry. A hit that holds
-     no query word in a field has no entry for that field.
+     no query word in a field has no entry for that field. For each requested field
+     variant that keeps spans, a hit also reads the span group of its document or best
+     child, whether or not the field holds a query word. The read runs in parallel with
+     the positions, so it adds no round.
+
+### Match details
+
+A caller that explains a result, or that ranks the page again with its own model, needs to
+know how each field matched, not only the score. With `matchDetails`, each returned hit
+contains `matchDetails`, and the response contains `matchDetails` one time, with what
+every hit's measures used:
+
+```json
+"matchDetails": {
+   "fields": [
+      { "field": "title", "variant": "exact", "coverage": 1, "strength": 0.82, "proximity": 1, "inOrder": 1, "similarity": 0.8 },
+      { "field": "phrases", "variant": "exact", "coverage": 1, "strength": 0.9, "similarity": 1, "value": 2 },
+      { "field": "body", "variant": "exact", "child": 3, "coverage": 0.67, "strength": 0.41, "proximity": 0.5, "inOrder": 0.5 }
+   ],
+   "vectors": { "chunkVector": 0.61 }
+}
+```
+
+**The fields.** By default, the details measure the searched `fields`, then the fields of
+each [extra word list](ranking.md#extra-word-lists), each one time, so a field that only a
+word list uses is measured too. `matchDetails.fields` names other fields. Each field is
+measured in each variant that the request sends tokens for and the field declares. A
+child-unit field is measured in the best child of the hit, as `child`. A hit with no best
+child has `coverage` 0 for that field and no other measure.
+
+**The words.** The words of a variant are the distinct words of its tokens, in order of
+first occurrence, as the [phrase rescore](ranking.md#proximity-mode) and
+[field matching](ranking.md#field-matching) count them. A field holds a word when it holds
+any of its alternatives, or a one-word [synonym](synonyms.md) of it. With `maxWords`, the
+measures use only the `maxWords` words with the largest weights in the `rankBy` field
+variant, ties to the lower index. Each variant keeps a word when the limit keeps any index
+that the word holds: a variant that joins two words of the `rankBy` variant keeps the
+joined word when either is kept. A word that is left out also breaks the neighbor pairs
+that it is in.
+
+**The weights.** The weight of a word in a field variant is its IDF over the whole index,
+as stored: ln(1 + (N − df + 0.5) / (df + 0.5)), where df is the sum over the segments of
+the units that hold the word, and N is the sum of the units (documents, or children for a
+child-unit field). A word with alternatives takes the weight of its most common
+alternative. Synonyms do not change a weight. Tombstoned units count.
+
+**The measures.** Each measure is from 0 to 1. A measure that does not apply is left out:
+
+| Measure | Value | Left out when |
+| --- | --- | --- |
+| `coverage` | The summed weights of the words that the field holds, divided by the summed weights of all the words | Never |
+| `strength` | The BM25 score of the field divided by its largest value: Σ weight × tf × (k1 + 1) / (tf + k1 × L) over Σ weight × (k1 + 1), where L = 1 − b + b × length / average length, and tf counts the positions of the word's best form (see below) | No best child |
+| `proximity` | For each pair of words, 1 / (1 + cost), 0 when the cost is `phrase.maxGap` or more, averaged with the summed weights of its two words. The cost is that of [proximity mode](ranking.md#proximity-mode), and a pair with a word that the field does not hold counts as 0. With more than 8 words, only words at most 3 apart pair | Fewer than two words, or a variant without `positions` |
+| `inOrder` | The neighbor pairs of the request (words with at most `phrase.maxEmptyBetween` empty positions, and nothing else, between them) that are neighbors in the field in the same order, divided by all the neighbor pairs | No neighbor pair, or a variant without `positions` |
+| `similarity` | 2 × shared words / (request words + field words), as [field matching](ranking.md#field-matching) calculates it, except that a word held through a one-word synonym is shared here, where field matching counts only the request's own forms. With a `valueGap`, the similarity of each value, and the best one; `value` gives its index | A variant without `wordCounts`, or a child-unit field |
+| `vectors` | For each entry of the request's `vectors`, by field: (s − floor) / (1 − floor), at least 0, where s is the similarity that the entry's list gave the hit | The entry's list did not find the hit |
+
+**Strength from the impacts.** The index does not store the length of each field. Thus
+`strength` divides each stored [impact](formats/lexical.md#impacts) of a word by the
+segment's `impactScale` and by the word's IDF over the epoch's segments, which gives
+tf × (k1 + 1) / (tf + k1 × L) of that word without its length. Each form of a word, such
+as an alternative or a one-word synonym, has its own impact, and impacts saturate
+separately, so they do not add: a field that holds a word in two forms takes the share of
+its best form, not the tf of both. A merge or a rebuild
+scores with the totals of every segment that it writes, and a delta with the parent
+epoch's, so the epoch's IDF is the one that the impacts used until deltas change the
+totals. An impact is rounded to one of 255 levels, so the share of each word is off by at
+most 0.5 / (`impactScale` × IDF). An impact is also at least 1, so a very common word,
+whose score × `impactScale` is below 0.5, is off by up to 1 / (`impactScale` × IDF).
+After deltas, the IDF has drifted a little more, until
+the next merge scores every impact again.
+
+**Read once.** The response's `matchDetails` gives:
+
+   * `words`: each measured word, with its `variant`, its `index` in the request's tokens
+     as sent (as highlight `words` gives it), its `token` as searched, and its `weights`
+     by `field.variant`. After a [repair](#wildcards-and-repair) splits a word, each part
+     is a word of its own, with the index of the word that it replaced;
+   * `omitted`: the words that `maxWords` left out;
+   * `fields`: by `field.variant`, `k1`, `b`, and `averageLength`, the tokens of the field
+     over all segments divided by the units that hold one;
+   * `settings`: `maxEmptyBetween` and `maxGap`, `maxPairDistance` (3) when more than 8
+     words are measured, and `vectorFloors` by field.
+
+**Cost.** The weights need each word's dictionary entry in each segment, for each
+measured field variant. These lookups rest on the request alone, so they run beside
+retrieval, in round C4, for every request that asks for details, even one that returns
+no hit. For a field that the request does not search, they are dictionary blocks that the
+query would not read otherwise. After the page is known, the details read, for each
+segment of the page and each measured field, the posting blocks and position groups of
+each form of each word once for all the page's hits, as phrase rescoring reads them, and
+the word count or value span column. In one measurement on a cold engine (3,000
+documents, six words, ten hits, one searched field), a page took 22 requests with no
+details, 23 with the searched field measured, and 61 with two more fields that retrieval
+did not read.
 
 ### Depth
 
@@ -994,10 +1135,12 @@ The values above are examples.
 | `hits[].stored` | The schema's `stored` fields from the document store |
 | `hits[].collapsed` | Present when the request [collapses](#collapse): how many other candidates share the hit's value |
 | `hits[].matchedEntries` | Present when the index has [access entries](formats/permissions.md#access-entries): the entries through which the caller reaches the hit, each by its place in the document's `entries` list, from 0. An entry is listed when the claims can see it and it passes each entry filter. A document that was written with no entries reports `[ 0 ]` |
-| `hits[].highlights` | Present when the request asks for [highlights](#highlights): each field variant's `field`, `variant`, `positions`, and for a child-unit field `child` |
-| `hits[].sort` | Present when the request sorts: the hit's sort values, then its ID, which a [`searchAfter`](#sort) takes to continue after it |
+| `hits[].highlights` | Present when the request asks for [highlights](#highlights): each field variant's `field`, `variant`, `positions`, `words`, `spans` when the variant keeps them, and for a child-unit field `child` |
+| `hits[].sort` | Present when the request sorts: the hit's sort values, exact tier, score, and tie-break values, then its ID, which a [`searchAfter`](#sort) takes to continue after it |
 | `candidates` | Distinct eligible documents across the retrieval lists before paging |
 | `belowFloor` | Present and `true` when `fusion.belowFloor` is `nearest` and the hits came from below the similarity floors |
+| `hits[].matchDetails` | Present when the request asks for [match details](#match-details): `fields`, each field variant's measures, and `vectors`, each similarity vector's measure |
+| `matchDetails` | Present when the request asks for [match details](#match-details): the `words`, `omitted` words, field `fields` constants, and `settings` that the measures used |
 | `rewrites` | Present when wildcards or repair changed a word or would have: one entry per word with `variant`, `position` (its index in that variant's tokens), `typed`, `replacement`, `reason`, and `applied` ([wildcards and repair](#wildcards-and-repair)) |
 | `facets` | Present when the request names facets: one entry per facet, in request order, with its `field`, `values` (`value` and `count`) for a keyword or `ranges` (`key` and `count`), `min`, and `max` for a date or number, and `missing` ([Facets](#facets)) |
 | `reads` | Storage requests and bytes for this query. `localRequests` and `localBytes` count the reads a [local replica](#the-local-replica) answered, which `requests` and `bytes` leave out. **Planned, not built:** `reads.cacheHits`, and a [query record](observability.md#query-records) with the per-round breakdown |
@@ -1104,14 +1247,14 @@ nothing to read costs nothing.
 | --- | --- | --- |
 | C1 | Commit log listing (durable tier) | The cached epoch was confirmed longer ago than the refresh interval |
 | C2 | Manifest (durable tier) | The epoch's manifest is not cached |
-| C3 | Each segment's metadata (`meta.bin`: partition directories, child map, permission index and string table, row group offsets, and a delta's dictionary index), the shared dictionary index, and the synonym set | Not cached |
-| C4 | The dictionary blocks for the query's term keys: one shared block per key, plus one block per key in each delta segment | Not cached |
+| C3 | Each segment's metadata (`meta.bin`: partition directories, child map, permission index and string table, row group and span group offsets, and a delta's dictionary index), the shared dictionary index, and the synonym set | Not cached |
+| C4 | The dictionary blocks for the query's term keys: one shared block per key, plus one block per key in each delta segment; with match details, also the keys of each measured field variant | Not cached |
 | 1 | Posting lists of up to 32 KiB in full, and heads of longer lists (every list in full in a segment scored exhaustively); visibility data (the permission groups the claims name, filter columns, and tombstones); document ID map entries for pins; probed partition ranges of the binary signature matrix and their row map entries | Not cached |
 | 2 | Blocks of blocked lists that can still matter (none in a segment scored exhaustively); int8 rows of vector candidates | Not cached |
 | 2B | Child-unit blocks still unread for candidates that can reach θ | The breadth-bonus cap is greater than 0 and round 2 pruned such blocks |
 | E | Posting blocks of each exact token that can hold a candidate's units, when not already fetched | `match` is `exactFirst`, `exactWordsFirst`, or `exact` |
 | 3 | Position groups (and their posting blocks, when not already fetched) for candidates in the phrase window; for a child-unit field, the group holding the best child, or every group whose block intersects the child range of a document with no best child | Phrase rescore is on and some positions-enabled variant has two or more query tokens (two or more distinct ones in `proximity` mode) |
-| 4 | Document store row groups for the returned page, one ranged read of `doc/rows.bin` each | Not cached |
+| 4 | Document store row groups for the returned page, one ranged read of `doc/rows.bin` each; with highlights, the span group of each hit's document or best child, one ranged read of `doc/spans.bin` or `doc/child-spans.bin` each, in parallel with its positions; with match details, the posting blocks and position groups of each measured word in each segment of the page, once for all its hits, and the word count and value span columns | Not cached |
 
 The depth of the request sets how much rounds 1 and 2 read:
 

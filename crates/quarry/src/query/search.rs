@@ -1,6 +1,7 @@
 //! One search over one epoch: retrieval, fusion, phrase and recency adjustment, pins,
 //! the final order, and the page of hits (docs/query.md, docs/ranking.md).
 
+use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -29,13 +30,14 @@ use crate::query::highlight::{list_highlights, Highlight};
 use crate::query::idf::get_idf;
 use crate::query::keyword_match::{list_keyword_clauses, KeywordClause};
 use crate::query::lexical::{get_score_ceiling, plan_terms, plan_typed_terms, LexicalScore, PlannedTerm};
-use crate::query::maxscore::{retrieve_lexical, LexicalContext};
+use crate::query::match_details::{measure_page, plan_match_details, HitMatchDetails, MatchPlan, MatchSummary, MeasuredHit};
+use crate::query::maxscore::{retrieve_lexical, LexicalContext, EVERY_MATCH};
 use crate::query::phrase::{join_synonym_tokens, list_phrase_bonuses, list_phrase_pairs, list_phrase_tokens, PhraseCandidate};
 use crate::query::request::{
-   to_exact_request, to_word_list_request, AppliesTo, BelowFloor, Claim, Filter, MatchMode, NormalizedRequest, QueryVector, RecencyCurve,
-   SimilarityVector, SortKey, UnknownWord, WordList, WordListWords,
+   to_exact_request, to_word_list_request, AppliesTo, BelowFloor, Claim, Filter, MatchMode, NormalizedRequest, PhraseOptions, QueryVector,
+   RecencyCurve, SearchAfter, SimilarityVector, SortKey, UnknownWord, WordList, WordListWords,
 };
-use crate::query::rewrite::{prepare_request, Rewrite};
+use crate::query::rewrite::{get_typed_index, prepare_request, Rewrite};
 use crate::query::segment_reader::{load_tombstones, CachedObject, SegmentReader, TieredStore};
 use crate::query::segment_state::SegmentState;
 use crate::query::shared_dictionary::SharedDictionary;
@@ -104,6 +106,10 @@ pub struct SearchHit {
    /// Where the hit holds the query's words, when the request asks for highlights.
    #[serde(skip_serializing_if = "Option::is_none")]
    pub highlights: Option<Vec<Highlight>>,
+
+   /// How the hit's fields match the query's words, when the request asks for details.
+   #[serde(skip_serializing_if = "Option::is_none")]
+   pub match_details: Option<HitMatchDetails>,
 
    /// How many other candidates share the hit's collapse value, when the request
    /// collapses.
@@ -178,6 +184,10 @@ pub struct SearchResponse {
    /// The words wildcards and repair changed, or would have under `asTyped`.
    #[serde(skip_serializing_if = "Vec::is_empty")]
    pub rewrites: Vec<Rewrite>,
+
+   /// The words, weights, and settings every hit's match details used.
+   #[serde(rename = "matchDetails", skip_serializing_if = "Option::is_none")]
+   pub match_details: Option<MatchSummary>,
    pub reads: ReadCounts,
 }
 
@@ -187,6 +197,7 @@ struct ScopeResult {
    candidates: usize,
    below_floor: bool,
    facets: Vec<FacetCounts>,
+   match_summary: Option<MatchSummary>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -383,6 +394,16 @@ struct LexicalList {
    ceiling: f64,
 }
 
+/// How many documents the request's word lists keep: every match when the sort covers
+/// them all, else `depth`.
+fn get_word_depth(request: &NormalizedRequest) -> usize {
+   if request.sort_all_matches {
+      EVERY_MATCH
+   } else {
+      request.depth
+   }
+}
+
 async fn get_lexical_list(
    segments: &[Arc<SegmentState>],
    view: &EpochView,
@@ -395,7 +416,7 @@ async fn get_lexical_list(
 
    let terms = plan_terms(segments, &view.schema, request, synonym_terms).await?;
 
-   let context = LexicalContext { terms: &terms, segments, schema: &view.schema, depth: request.depth, only: None };
+   let context = LexicalContext { terms: &terms, segments, schema: &view.schema, depth: get_word_depth(request), only: None };
    let scores = retrieve_lexical(&context).await?;
    let ceiling = get_score_ceiling(&terms, request, &view.schema);
 
@@ -688,6 +709,21 @@ async fn list_tie_values(candidates: &[Candidate], segments: &[Arc<SegmentState>
       .await
    }))
    .await
+}
+
+/// A sorted hit's place in the final order, which `searchAfter` takes back: its sort
+/// values, exact tier, score, and tie-break values, then its ID.
+fn get_hit_sort(candidate: &Candidate, id: &str) -> Vec<serde_json::Value> {
+   let tie_values = candidate.tie_values.iter().map(|value| value.map_or(serde_json::Value::Null, serde_json::Value::from));
+
+   candidate
+      .sort_values
+      .iter()
+      .map(SortScalar::to_json)
+      .chain([serde_json::Value::from(candidate.tier), serde_json::Value::from(candidate.score)])
+      .chain(tie_values)
+      .chain(std::iter::once(serde_json::Value::from(id)))
+      .collect()
 }
 
 fn compare_without_id(schema: &IndexSchema, sort: &[SortKey], a: &Candidate, b: &Candidate) -> Ordering {
@@ -1092,9 +1128,7 @@ async fn build_hits(
       });
 
       let id = get_row_id(&row)?;
-      let sort = (!request.sort.is_empty()).then(|| {
-         candidate.sort_values.iter().map(SortScalar::to_json).chain(std::iter::once(serde_json::Value::from(id.as_str()))).collect()
-      });
+      let sort = (!request.sort.is_empty()).then(|| get_hit_sort(candidate, &id));
 
       Ok::<_, QuarryError>(SearchHit {
          rank: request.from + index + 1,
@@ -1111,6 +1145,7 @@ async fn build_hits(
          stored: StoredFields(stored),
          sort,
          highlights: None,
+         match_details: None,
          collapsed: candidate.collapsed,
          matched_entries: segments[candidate.segment_index].list_matched_entries(candidate.ordinal),
       })
@@ -1174,15 +1209,16 @@ async fn rank_words_first(
 
    load_sort_keys(&mut words, Some(&exact.terms), segments, &view.schema, request).await?;
 
-   let limit = request.depth.max(request.phrase.window);
+   let depth = get_word_depth(request);
+   let limit = depth.max(request.phrase.window);
    let mut ordered = sort_final(words, segments, &view.schema, &request.sort, limit, true).await?;
 
    apply_phrase(&mut ordered, segments, view, request, phrase_tokens).await?;
 
    // Documents still tied here keep a fixed index order, so only a tie at the cut reads IDs.
-   let mut ordered = sort_final(ordered, segments, &view.schema, &request.sort, request.depth, true).await?;
+   let mut ordered = sort_final(ordered, segments, &view.schema, &request.sort, depth, true).await?;
 
-   ordered.truncate(request.depth);
+   ordered.truncate(depth);
 
    for (index, candidate) in ordered.iter_mut().enumerate() {
       let rank = index + 1;
@@ -1394,12 +1430,20 @@ async fn search_in_scope(
    }
 
    let synonym_terms = expand_request(synonyms.as_deref(), request, alternatives);
+   let held_tokens = join_synonym_tokens(request, &synonym_terms);
    let no_synonyms = HashMap::new();
    let phrase_tokens = list_phrase_tokens(request, &synonym_terms);
 
    let is_words_first = request.match_mode == MatchMode::ExactWordsFirst;
 
-   let (lexical, exact, vector, similarity, unknown_word, keyword_hits, word_lists) = futures::try_join!(
+   // A sort over every match gives every match its phrase and field match bonuses, so a
+   // document scores the same on every page.
+   let scoring = match request.sort_all_matches {
+      true => Cow::Owned(NormalizedRequest { phrase: PhraseOptions { window: EVERY_MATCH, ..request.phrase }, ..request.clone() }),
+      false => Cow::Borrowed(request),
+   };
+
+   let (lexical, exact, vector, similarity, unknown_word, keyword_hits, word_lists, match_plan) = futures::try_join!(
       get_lexical_list(&segments, view, request, &synonym_terms),
       async {
          // In exact mode the main list already searches only exact tokens.
@@ -1420,6 +1464,14 @@ async fn search_in_scope(
       find_unknown_word(&segments, view, request),
       list_keyword_clauses(&segments, request),
       try_join_all(request.word_lists.iter().map(|list| get_word_list(view, request, list, &segments, &synonym_terms))),
+      async {
+         // The details' weights rest on the request alone, so their lookups run beside
+         // retrieval.
+         match &request.match_details {
+            Some(details) => plan_match_details(&segments, &view.schema, request, details, &held_tokens).await.map(Some),
+            None => Ok(None),
+         }
+      },
    )?;
 
    let similarity = add_fallback_scores(similarity, view, request);
@@ -1442,7 +1494,7 @@ async fn search_in_scope(
    let vector_weight = unknown_word.and_then(|unknown_word| unknown_word.vector_weight).unwrap_or(request.fusion.vector_weight);
 
    let mut candidates = if is_words_first {
-      rank_words_first(&lexical, &exact, &segments, view, request, &phrase_tokens, lexical_weight).await?
+      rank_words_first(&lexical, &exact, &segments, view, &scoring, &phrase_tokens, lexical_weight).await?
    } else {
       let rrf_k = request.fusion.rrf_k;
       let lists = [
@@ -1482,24 +1534,28 @@ async fn search_in_scope(
       add_similarity(&mut candidates, &mut by_key, &request.vectors, &similarity, view, unknown_word.is_some(), request.fusion.below_floor);
    load_sort_keys(&mut candidates[keyed..], tier_terms, &segments, &view.schema, request).await?;
 
-   let (candidates, candidate_count, facets) = prepare_candidates(candidates, &segments, request).await?;
+   let (candidates, candidate_count, facets) = count_candidates(candidates, &segments, request).await?;
 
    let page_end = request.from + request.k + request.pins.len();
 
    // This sort only picks the candidates that phrase adjusts; the sort after recency orders
-   // what is returned, ties by ID included.
+   // what is returned, ties by ID included. Bonuses come before the cursor, so the window
+   // is the same on every page.
    let fused = if is_words_first {
       candidates
    } else {
-      let mut fused = sort_final(candidates, &segments, &view.schema, &request.sort, page_end.max(request.phrase.window), true).await?;
+      // A fixed limit puts a tie at the window's cut in the same order whatever the page.
+      let mut fused = sort_final(candidates, &segments, &view.schema, &request.sort, scoring.phrase.window, true).await?;
 
-      apply_phrase(&mut fused, &segments, view, request, &phrase_tokens).await?;
+      apply_phrase(&mut fused, &segments, view, &scoring, &phrase_tokens).await?;
       fused
    };
 
-   let mut fused = apply_field_match(fused, &segments, view, request).await?;
+   let mut fused = apply_field_match(fused, &segments, view, &scoring).await?;
 
    apply_recency(&mut fused, &segments, view, request).await?;
+
+   let fused = drop_passed_candidates(fused, &segments, &view.schema, request).await?;
 
    let fused = match &request.collapse {
       Some(field) => collapse_candidates(fused, field, &segments, &view.schema, request).await?,
@@ -1512,27 +1568,42 @@ async fn search_in_scope(
    let page_stop = (request.from + request.k).min(ordered.len());
 
    let page = &ordered[page_start..page_stop];
-   let mut hits = build_hits(page, &segments, view, request).await?;
+   let highlights = async {
+      match &request.highlight {
+         Some(fields) => try_join_all(page.iter().map(|candidate| {
+            let segment = &segments[candidate.segment_index];
 
-   if let Some(fields) = &request.highlight {
-      let tokens = join_synonym_tokens(request, &synonym_terms);
-      let found = try_join_all(page.iter().map(|candidate| {
-         list_highlights(&segments[candidate.segment_index], candidate.ordinal, candidate.best_child_index, fields, &tokens, &view.schema)
-      }))
-      .await?;
-
-      for (hit, highlights) in hits.iter_mut().zip(found) {
-         hit.highlights = Some(highlights);
+            list_highlights(segment, candidate.ordinal, candidate.best_child_index, fields, &held_tokens, &view.schema)
+         }))
+         .await
+         .map(Some),
+         None => Ok(None),
       }
+   };
+   let details = async {
+      match &match_plan {
+         Some(plan) => list_match_details(plan, page, &segments, request, &similarity).await.map(Some),
+         None => Ok(None),
+      }
+   };
+   let (mut hits, highlights, details) = futures::try_join!(build_hits(page, &segments, view, request), highlights, details)?;
+
+   for (hit, highlights) in hits.iter_mut().zip(highlights.into_iter().flatten()) {
+      hit.highlights = Some(highlights);
    }
 
-   Ok(ScopeResult { hits, candidates: candidate_count, below_floor: is_below_floor, facets })
+   for (hit, details) in hits.iter_mut().zip(details.into_iter().flatten()) {
+      hit.match_details = Some(details);
+   }
+
+   let match_summary = match_plan.map(|plan| plan.summary);
+
+   Ok(ScopeResult { hits, candidates: candidate_count, below_floor: is_below_floor, facets, match_summary })
 }
 
-/// Load the candidates' sort values, count them and their facets, then drop those a
-/// `searchAfter` cursor has passed, so the counts describe the whole result, not what is
-/// left of it.
-async fn prepare_candidates(
+/// Load the candidates' sort values, and count them and their facets, so the counts
+/// describe the whole result on every page, not what follows a cursor.
+async fn count_candidates(
    mut candidates: Vec<Candidate>,
    segments: &[Arc<SegmentState>],
    request: &NormalizedRequest,
@@ -1545,24 +1616,43 @@ async fn prepare_candidates(
       candidate.sort_values = values;
    }
 
-   let Some(after) = &request.search_after else {
-      return Ok((candidates, count, facets));
-   };
+   Ok((candidates, count, facets))
+}
 
-   let orders: Vec<Ordering> =
-      candidates.iter().map(|candidate| compare_sort_values(&request.sort, &candidate.sort_values, &after.values)).collect();
+/// The cursor's place in the final order, as a candidate to compare with.
+fn get_cursor_candidate(after: &SearchAfter) -> Candidate {
+   let mut cursor = Candidate::new(0, 0, 0);
+
+   cursor.sort_values = after.values.clone();
+   cursor.tier = after.tier;
+   cursor.score = after.score;
+   cursor.tie_values = after.tie_values.clone();
+   cursor
+}
+
+/// Drop the candidates that a `searchAfter` cursor has passed: those before it in the final
+/// order, and, at its very place, those whose ID is not after its own.
+async fn drop_passed_candidates(
+   mut candidates: Vec<Candidate>,
+   segments: &[Arc<SegmentState>],
+   schema: &IndexSchema,
+   request: &NormalizedRequest,
+) -> Result<Vec<Candidate>> {
+   let Some(after) = &request.search_after else {
+      return Ok(candidates);
+   };
+   let cursor = get_cursor_candidate(after);
+   let orders: Vec<Ordering> = candidates.iter().map(|candidate| compare_without_id(schema, &request.sort, candidate, &cursor)).collect();
    let tied: Vec<usize> = (0..candidates.len()).filter(|&position| orders[position] == Ordering::Equal).collect();
 
    load_ids(&mut candidates, &tied, segments).await?;
 
-   let kept = candidates
+   Ok(candidates
       .into_iter()
       .zip(orders)
       .filter(|(candidate, order)| is_after_cursor(*order, candidate.id.as_deref(), &after.id))
       .map(|(candidate, _)| candidate)
-      .collect();
-
-   Ok((kept, count, facets))
+      .collect())
 }
 
 /// Whether a document follows the cursor, given how its sort values compare with the
@@ -1656,8 +1746,29 @@ async fn browse(segments: &[Arc<SegmentState>], view: &EpochView, request: &Norm
    }
 
    if let Some(after) = &request.search_after {
-      let orders: Vec<Ordering> = values.iter().map(|row| compare_sort_values(&request.sort, row, &after.values)).collect();
+      let mut orders: Vec<Ordering> = values.iter().map(|row| compare_sort_values(&request.sort, row, &after.values)).collect();
       let tied: Vec<usize> = kept.iter().copied().filter(|&position| orders[position] == Ordering::Equal).collect();
+      let mut keyed: Vec<Candidate> = tied
+         .iter()
+         .map(|&position| {
+            let (segment_index, ordinal) = documents[position];
+            let mut candidate = Candidate::new(get_key(&view.segments, segment_index, ordinal), segment_index, ordinal);
+
+            candidate.sort_values = values[position].clone();
+            candidate
+         })
+         .collect();
+
+      // Ties on the sort values follow the rest of the final order: the tie-breaks.
+      load_sort_keys(&mut keyed, None, segments, &view.schema, request).await?;
+
+      let cursor = get_cursor_candidate(after);
+
+      for (&position, candidate) in tied.iter().zip(&keyed) {
+         orders[position] = compare_without_id(&view.schema, &request.sort, candidate, &cursor);
+      }
+
+      let tied: Vec<usize> = tied.into_iter().filter(|&position| orders[position] == Ordering::Equal).collect();
       let tied_ids = try_join_all(tied.iter().map(|&position| read_id(segments, documents[position].0, documents[position].1))).await?;
 
       for (position, id) in tied.into_iter().zip(tied_ids) {
@@ -1699,7 +1810,47 @@ async fn browse(segments: &[Arc<SegmentState>], view: &EpochView, request: &Norm
    let page = &sorted[request.from.min(sorted.len())..page_end.min(sorted.len())];
    let hits = build_hits(page, segments, view, request).await?;
 
-   Ok(ScopeResult { hits, candidates: documents.len(), below_floor: false, facets })
+   Ok(ScopeResult { hits, candidates: documents.len(), below_floor: false, facets, match_summary: None })
+}
+
+/// Measure each returned hit's match (docs/query.md#match-details). A similarity vector
+/// measures a hit that its list found.
+async fn list_match_details(
+   plan: &MatchPlan,
+   page: &[Candidate],
+   segments: &[Arc<SegmentState>],
+   request: &NormalizedRequest,
+   similarity: &[Vec<VectorScore>],
+) -> Result<Vec<HitMatchDetails>> {
+   let found: Vec<HashMap<(usize, u32), f64>> =
+      similarity.iter().map(|scores| scores.iter().map(|score| ((score.segment_index, score.ordinal), score.score)).collect()).collect();
+
+   let hits = page
+      .iter()
+      .map(|candidate| {
+         let key = (candidate.segment_index, candidate.ordinal);
+         let vectors = request
+            .vectors
+            .iter()
+            .zip(&found)
+            .filter_map(|(vector, scores)| {
+               let score = scores.get(&key)?;
+
+               Some((vector.query.field.clone(), ((score - vector.floor) / (1.0 - vector.floor)).max(0.0)))
+            })
+            .collect();
+
+         MeasuredHit {
+            segment: &segments[candidate.segment_index],
+            segment_index: candidate.segment_index,
+            ordinal: candidate.ordinal,
+            best_child: candidate.best_child_index,
+            vectors,
+         }
+      })
+      .collect();
+
+   measure_page(plan, hits).await
 }
 
 /// Run one query against one epoch (docs/query.md and docs/ranking.md).
@@ -1714,17 +1865,31 @@ pub async fn search_epoch(context: &SearchContext, view: &EpochView, request: No
    })
    .await?;
    let request = &rewritten.request;
+   let mut hits = found.hits;
+   let mut match_summary = found.match_summary;
+
+   // Words are named by their index in the request as sent, as highlights name them.
+   for word in match_summary.iter_mut().flat_map(|summary| summary.words.iter_mut().chain(summary.omitted.iter_mut())) {
+      word.index = get_typed_index(&rewritten.rewrites, &word.variant, word.index);
+   }
+
+   for highlight in hits.iter_mut().flat_map(|hit| hit.highlights.iter_mut().flatten()) {
+      for word in &mut highlight.words {
+         *word = get_typed_index(&rewritten.rewrites, &highlight.variant, *word as usize) as u32;
+      }
+   }
 
    Ok(SearchResponse {
       index: view.index.clone(),
       epoch: view.epoch,
       depth: request.depth,
       vector_depth: request.vector_depth,
-      hits: found.hits,
+      hits,
       candidates: found.candidates,
       below_floor: found.below_floor,
       facets: found.facets,
       rewrites: rewritten.rewrites,
+      match_details: match_summary,
       reads: ReadCounts::from_stats(&stats),
    })
 }
@@ -1746,6 +1911,7 @@ mod tests {
          stored: StoredFields(vec![("title".to_string(), serde_json::json!("T")), ("a".to_string(), serde_json::json!(1))]),
          sort: None,
          highlights: None,
+         match_details: None,
          collapsed: None,
          matched_entries: None,
       };
