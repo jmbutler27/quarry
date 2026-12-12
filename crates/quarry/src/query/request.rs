@@ -381,6 +381,8 @@ pub struct SearchRequest {
    pub repair: Option<RepairInput>,
    #[serde(default)]
    pub as_typed: bool,
+   #[serde(default)]
+   pub sort_all_matches: bool,
 }
 
 /// A request's filter. With `or_missing`, a document with no value in the field passes too.
@@ -437,10 +439,14 @@ pub struct SortKey {
    pub descending: bool,
 }
 
-/// Where a sorted page starts: after the document with these sort values and this ID.
+/// Where a sorted page starts: after the document with these sort values, exact tier,
+/// score, tie-break values, and ID, which together give its place in the final order.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SearchAfter {
    pub values: Vec<Option<SortScalar>>,
+   pub tier: u32,
+   pub score: f64,
+   pub tie_values: Vec<Option<f64>>,
    pub id: String,
 }
 
@@ -725,6 +731,10 @@ pub struct NormalizedRequest {
 
    /// Report what wildcards and repair would change, without changing the query.
    pub as_typed: bool,
+
+   /// Whether the sort orders every document that matches the words, not only those
+   /// within `depth`.
+   pub sort_all_matches: bool,
    pub k: usize,
    pub from: usize,
    pub depth: usize,
@@ -1188,7 +1198,7 @@ fn normalize_sort(request: &SearchRequest, schema: &IndexSchema) -> Result<Vec<S
 
 /// Read a `searchAfter` cursor: one value per sort key (a number for a date or number, a
 /// string for a keyword, null for a missing value), then the document ID.
-fn normalize_search_after(request: &SearchRequest, sort: &[SortKey], from: usize) -> Result<Option<SearchAfter>> {
+fn normalize_search_after(request: &SearchRequest, sort: &[SortKey], from: usize, schema: &IndexSchema) -> Result<Option<SearchAfter>> {
    let Some(values) = &request.search_after else {
       return Ok(None);
    };
@@ -1198,9 +1208,24 @@ fn normalize_search_after(request: &SearchRequest, sort: &[SortKey], from: usize
       return Err(invalid("searchAfter needs a sort, and takes no from"));
    }
 
-   let Some((serde_json::Value::String(id), keyed)) = values.split_last().filter(|(_, keyed)| keyed.len() == sort.len()) else {
-      return Err(invalid("searchAfter takes one value per sort field, then the document ID"));
+   let shape = "searchAfter takes a sorted hit's sort: a value per sort field, the tier, the score, a value per tie-break, then the ID";
+   let tie_breaks = schema.tie_break.len();
+   let Some((serde_json::Value::String(id), keyed)) = values.split_last().filter(|(_, keyed)| keyed.len() == sort.len() + 2 + tie_breaks)
+   else {
+      return Err(invalid(shape));
    };
+   let (keyed, rest) = keyed.split_at(sort.len());
+   let (Some(tier), Some(score)) = (rest[0].as_u64().and_then(|tier| u32::try_from(tier).ok()), rest[1].as_f64()) else {
+      return Err(invalid(shape));
+   };
+   let tie_values = rest[2..]
+      .iter()
+      .map(|value| match value {
+         serde_json::Value::Null => Ok(None),
+         serde_json::Value::Number(number) => Ok(number.as_f64()),
+         _ => Err(invalid(shape)),
+      })
+      .collect::<Result<Vec<_>>>()?;
 
    let values = sort
       .iter()
@@ -1213,7 +1238,7 @@ fn normalize_search_after(request: &SearchRequest, sort: &[SortKey], from: usize
       })
       .collect::<Result<Vec<_>>>()?;
 
-   Ok(Some(SearchAfter { values, id: id.clone() }))
+   Ok(Some(SearchAfter { values, tier, score, tie_values, id: id.clone() }))
 }
 
 fn normalize_facets(request: &SearchRequest, schema: &IndexSchema) -> Result<Vec<Facet>> {
@@ -1604,7 +1629,7 @@ pub fn normalize_request(request: &SearchRequest, schema: &IndexSchema) -> Resul
    let has_vectors = request.vectors.as_ref().is_some_and(|vectors| !vectors.is_empty());
 
    let sort = normalize_sort(request, schema)?;
-   let search_after = normalize_search_after(request, &sort, from)?;
+   let search_after = normalize_search_after(request, &sort, from, schema)?;
    let highlight = request.highlight.as_ref().map(|input| input.fields.clone().unwrap_or_else(|| fields.clone()));
 
    if let Some(name) = highlight.iter().flatten().find(|name| schema.as_text(name).is_none()) {
@@ -1629,6 +1654,10 @@ pub fn normalize_request(request: &SearchRequest, schema: &IndexSchema) -> Resul
    // through without repeating a group; it pages with from instead.
    if collapse.is_some() && search_after.is_some() && has_query {
       return Err(invalid("a query with tokens or a vector pages a collapsed result with from, not searchAfter"));
+   }
+
+   if request.sort_all_matches && (sort.is_empty() || request.tokens.is_none()) {
+      return Err(invalid("sortAllMatches needs a sort and tokens"));
    }
 
    if !sort.is_empty() && request.pins.as_ref().is_some_and(|pins| !pins.is_empty()) {
@@ -1744,6 +1773,7 @@ pub fn normalize_request(request: &SearchRequest, schema: &IndexSchema) -> Resul
       prefix,
       repair,
       as_typed: request.as_typed,
+      sort_all_matches: request.sort_all_matches,
       k,
       from,
       depth,

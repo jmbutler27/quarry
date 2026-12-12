@@ -46,6 +46,10 @@ struct TermState<'a> {
    only_units: Option<Arc<Vec<u8>>>,
 }
 
+/// A list depth that keeps every match: nothing can be pruned, so every list is read whole
+/// and scored in one pass.
+pub const EVERY_MATCH: usize = usize::MAX;
+
 pub struct LexicalContext<'a> {
    pub terms: &'a [PlannedTerm],
    pub segments: &'a [Arc<SegmentState>],
@@ -277,6 +281,10 @@ fn get_bonus_factor(term: &PlannedTerm, schema: &IndexSchema) -> f64 {
 
 /// Flag the segments whose plans have too many terms to skip safely.
 fn list_exhaustive_segments(context: &LexicalContext<'_>) -> Vec<bool> {
+   if context.depth == EVERY_MATCH {
+      return vec![true; context.segments.len()];
+   }
+
    let mut counts = vec![0usize; context.segments.len()];
 
    for term in context.terms {

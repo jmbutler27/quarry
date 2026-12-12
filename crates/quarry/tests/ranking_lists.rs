@@ -875,7 +875,7 @@ async fn facets_count_the_candidates_by_value_and_range() {
 fn get_sort_engine_input() -> (Value, Vec<Value>) {
    let schema = json!({
       "fields": {
-         "title": { "kind": "text", "variants": { "exact": { "weight": 1.0 } } },
+         "title": { "kind": "text", "variants": { "exact": { "weight": 1.0, "exact": true } } },
          "tag": { "kind": "keyword", "fast": true },
          "year": { "kind": "number", "fast": true },
       },
@@ -922,6 +922,120 @@ async fn a_sort_orders_by_fields_with_missing_values_last() {
       list_by_sort(&engine, json!({ "tokens": words, "sort": [ { "field": "tag" }, { "field": "year", "order": "desc" } ] })).await;
 
    assert_eq!(ids, vec!["c", "a", "b", "e"]);
+}
+
+#[tokio::test]
+async fn a_sort_over_every_match_pages_past_the_depth() {
+   let (schema, documents) = get_sort_engine_input();
+   let engine = build_engine_with(schema, &documents).await;
+   let words = json!({ "exact": ["storm"] });
+   let sort = json!([ { "field": "year", "order": "desc" } ]);
+
+   // Within a depth of 2, the sort sees only the two best matches.
+   let (_, _, candidates) = list_by_sort(&engine, json!({ "tokens": words, "sort": sort, "depth": 2, "k": 1 })).await;
+
+   assert_eq!(candidates, 2);
+
+   let mut seen = Vec::new();
+   let mut after = Value::Null;
+
+   loop {
+      let mut request = json!({ "tokens": words, "sort": sort, "depth": 2, "k": 1, "sortAllMatches": true });
+
+      if !after.is_null() {
+         request["searchAfter"] = after.clone();
+      }
+
+      let (ids, last, candidates) = list_by_sort(&engine, request).await;
+
+      assert_eq!(candidates, 4);
+
+      if ids.is_empty() {
+         break;
+      }
+
+      seen.extend(ids);
+      after = last[0].clone();
+   }
+
+   // b and c tie on year, and b holds the word twice, so it comes first.
+   assert_eq!(seen, vec!["b", "c", "a", "e"]);
+
+   // Exact words first cuts its fused word list at the same depth.
+   let request = json!({ "tokens": words, "sort": sort, "depth": 2, "k": 2, "sortAllMatches": true, "match": "exactWordsFirst" });
+   let (ids, _, candidates) = list_by_sort(&engine, request).await;
+
+   assert_eq!((ids, candidates), (vec!["b".to_string(), "c".to_string()], 4));
+
+   for mut request in [json!({ "tokens": words, "sortAllMatches": true }), json!({ "sort": sort, "sortAllMatches": true })] {
+      request["index"] = json!("test");
+      assert!(engine.search(serde_json::from_value(request.clone()).unwrap()).await.is_err(), "{request}");
+   }
+}
+
+/// Page through a sorted request `k` hits at a time, returning each hit's ID and score.
+async fn page_by_cursor(engine: &Engine, request: Value, k: usize) -> Vec<(String, f64)> {
+   let mut seen = Vec::new();
+   let mut after = Value::Null;
+
+   for _ in 0..20 {
+      let mut page = request.clone();
+
+      page["index"] = json!("test");
+      page["k"] = json!(k);
+
+      if !after.is_null() {
+         page["searchAfter"] = after.clone();
+      }
+
+      let response = engine.search(serde_json::from_value(page).unwrap()).await.unwrap();
+      let Some(last) = response.hits.last() else {
+         return seen;
+      };
+
+      after = Value::from(last.sort.clone().unwrap());
+      seen.extend(response.hits.iter().map(|hit| (hit.id.clone(), hit.score)));
+   }
+
+   panic!("a cursor never reached the end: {seen:?}");
+}
+
+#[tokio::test]
+async fn a_cursor_resumes_ties_in_score_order_with_the_same_scores_on_every_page() {
+   let (mut schema, _) = get_sort_engine_input();
+
+   schema["fields"]["title"]["variants"]["exact"]["positions"] = json!(true);
+
+   let titles = [
+      ("m", "harbor storm", 2010.0),
+      ("z", "storm x harbor", 2010.0),
+      ("c", "storm x x harbor", 2010.0),
+      ("a", "storm harbor x x x", 2001.0),
+      ("b", "storm", 2001.0),
+   ];
+   let documents: Vec<Value> = titles
+      .iter()
+      .map(|(id, title, year)| {
+         let tokens: Vec<&str> = title.split(' ').collect();
+
+         json!({ "id": id, "fields": { "title": { "exact": tokens }, "year": year, "tag": [ "x" ] } })
+      })
+      .chain((0..4).map(|index| json!({ "id": format!("filler{index}"), "fields": { "title": { "exact": [ "calm" ] } } })))
+      .collect();
+   let engine = build_engine_with(schema, &documents).await;
+   let sort = json!([ { "field": "year", "order": "desc" } ]);
+
+   for all in [false, true] {
+      // A window of 2 gives phrase bonuses to the first two in the whole order only.
+      let request = json!({ "tokens": { "exact": [ "storm", "harbor" ] }, "sort": sort, "sortAllMatches": all, "phrase": { "window": 2, "mode": "proximity" } });
+      let whole = page_by_cursor(&engine, request.clone(), 10).await;
+      let ids: Vec<&str> = whole.iter().map(|(id, _)| id.as_str()).collect();
+
+      // m, z, and c tie on year, and their scores fall in that order, against ID order.
+      assert_eq!(&ids[..3], ["m", "z", "c"], "sortAllMatches {all}");
+      assert_eq!(page_by_cursor(&engine, request.clone(), 1).await, whole, "sortAllMatches {all}");
+      assert_eq!(page_by_cursor(&engine, request, 2).await, whole, "sortAllMatches {all}");
+   }
 }
 
 #[tokio::test]

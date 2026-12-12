@@ -606,6 +606,7 @@ into a vector.
 | `filters` | Conditions every returned document must meet, combined with AND. A filter with `orMissing: true` also passes a document with no value in its field | None |
 | `facets` | Fast fields to count the candidates by; see [facets](#facets) | None |
 | `sort` | Fast fields to order results by, each `field` with an `order` of `asc` (the default) or `desc`; see [sort](#sort) | Score order |
+| `sortAllMatches` | With a `sort` and `tokens`: `true` to sort every document that matches the words, not only the best within `depth` ([Sort](#sort)) | `false` |
 | `searchAfter` | A sorted page's cursor: the `sort` of the last hit of the previous page ([Sort](#sort)) | None |
 | `collapse` | `{ "field": ... }`, a fast keyword field: return one result per value of it ([Collapse](#collapse)) | None |
 | `highlight` | `{}`, or `{ "fields": [...] }` naming text fields: report where each returned hit holds the query's words ([Highlights](#highlights)) | No highlights; with `{}`, the searched `fields` |
@@ -848,6 +849,24 @@ instead, as "newest first" or "by title" does:
    * **With words or a vector**, the sort orders the candidates of the request. These are
      the documents that its retrieval lists found within `depth`. Thus the sort orders the
      best matches, not every document that holds a query word.
+   * **Every match.** With `sortAllMatches`, the word list keeps every document that
+     matches the request's words, after filters, word rules, and permissions, whatever
+     the `depth`. The sort then orders all of them, as a browse orders every eligible
+     document, and a caller can page through all of them with `searchAfter`. Ties keep
+     score order, as above. The other lists, such as a vector list or an
+     [extra word list](ranking.md#extra-word-lists), still add their own candidates within
+     their own depths. `candidates` and facets count every match. Every match gets its
+     [phrase](ranking.md#phrase-rescore) and [field match](ranking.md#field-matching)
+     bonuses, not only the first `phrase.window`, so its score is the same on every page.
+     The exact list of the `exactFirst` and `exactWordsFirst`
+     [match modes](ranking.md#exact-words-first) keeps every match too.
+   * **The cost of every match.** The cost increases with the number of matching
+     documents: the word list reads every posting list of the query whole and scores each
+     match, with no pruning, and the sort reads the sort values of each match and gives
+     each one its bonuses. A cursor keeps no state, so every page pays this whole cost
+     again: to page through N matches at `k` per page costs about N / `k` times the cost
+     of one page. A page after a cursor also reads the ID of each match that ties with the
+     cursor on every value of the final order, which is rare when the score differs.
    * **With neither**, the request browses: every eligible document is a candidate, after
      filters, word rules, and permissions, with a score of 0. A browse reads the sort
      columns of each segment whole and checks the eligibility of every document. Thus its
@@ -855,20 +874,26 @@ instead, as "newest first" or "by title" does:
      count every eligible document.
    * **Pins** place documents in score order, so a sorted request takes no pins.
 
-Each hit of a sorted request contains `sort`: its value for each key (`null` for a missing
-value), then its ID. When the caller sends that array back as `searchAfter`, the engine
-returns the hits that follow it. Thus a caller can page through any number of results with
-`k` per page and no `from`:
+Each hit of a sorted request contains `sort`: its place in the
+[final order](ranking.md#final-order-pins-and-paging). That is its value for each key
+(`null` for a missing value), its exact tier, its score, its value for each tie-break of
+the schema (`null` for a missing value), then its ID. When the caller sends that array
+back as `searchAfter`, the engine returns the hits that follow it in the final order, so
+documents that tie on the sort keys resume in score order. Thus a caller can page through
+any number of results with `k` per page and no `from`:
 
 ```jsonc
 "sort": [ { "field": "published", "order": "desc" } ],
-"searchAfter": [ 1735689600000, "doc-1182" ],
+"searchAfter": [ 1735689600000, 0, 0.0161, "doc-1182" ],
 "k": 20
 ```
 
-A cursor needs no server state, because the order is total and the caller pins the epoch
-([Pinned epochs](#pinned-epochs)). `searchAfter` needs a `sort` and takes no `from` and no
-pins. On every page, the `candidates` and facets of the response describe the whole
+The score must be the same on every page, so the phrase, field match, and recency bonuses
+apply before the cursor: the phrase window is the first `phrase.window` candidates of the
+whole order, not those after the cursor. A cursor needs no server state, because the
+order is total and the caller pins the epoch ([Pinned epochs](#pinned-epochs)). Treat the
+array as opaque: send it back as it came. `searchAfter` needs a `sort` and takes no `from`
+and no pins. On every page, the `candidates` and facets of the response describe the whole
 result, not only what follows the cursor.
 
 ### Collapse
@@ -1104,7 +1129,7 @@ The values above are examples.
 | `hits[].collapsed` | Present when the request [collapses](#collapse): how many other candidates share the hit's value |
 | `hits[].matchedEntries` | Present when the index has [access entries](formats/permissions.md#access-entries): the entries through which the caller reaches the hit, each by its place in the document's `entries` list, from 0. An entry is listed when the claims can see it and it passes each entry filter. A document that was written with no entries reports `[ 0 ]` |
 | `hits[].highlights` | Present when the request asks for [highlights](#highlights): each field variant's `field`, `variant`, `positions`, `words`, `spans` when the variant keeps them, and for a child-unit field `child` |
-| `hits[].sort` | Present when the request sorts: the hit's sort values, then its ID, which a [`searchAfter`](#sort) takes to continue after it |
+| `hits[].sort` | Present when the request sorts: the hit's sort values, exact tier, score, and tie-break values, then its ID, which a [`searchAfter`](#sort) takes to continue after it |
 | `candidates` | Distinct eligible documents across the retrieval lists before paging |
 | `belowFloor` | Present and `true` when `fusion.belowFloor` is `nearest` and the hits came from below the similarity floors |
 | `hits[].matchDetails` | Present when the request asks for [match details](#match-details): `fields`, each field variant's measures, and `vectors`, each similarity vector's measure |
