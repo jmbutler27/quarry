@@ -1953,6 +1953,69 @@ async fn or_missing_lets_a_document_with_no_value_pass_a_filter() {
 }
 
 #[tokio::test]
+async fn a_none_in_ranges_filter_excludes_each_range_and_keeps_a_missing_value() {
+   let mut schema = get_dated_schema(json!({}));
+
+   schema["fields"]["titleVector"] = json!({ "kind": "vector", "unit": "document", "dims": DIMS });
+
+   let documents: Vec<Value> = get_dated_documents()
+      .into_iter()
+      .map(|mut document| {
+         document["vectors"] = json!({ "titleVector": encode(&get_axis_vector(&[0])) });
+         document
+      })
+      .collect();
+   let dated = build_engine_with(schema, &documents).await;
+   let ranges = json!([ { "gte": "2000-01-01", "lt": "2010-01-01" }, { "gte": "2020-06-01", "lte": "2020-06-01" } ]);
+   let excluded = json!({ "field": "published", "noneInRanges": ranges });
+
+   assert_eq!(list_sorted(&dated, json!({ "tokens": { "exact": [ "harbor" ] }, "filters": [ excluded ] })).await, vec!["old", "undated"]);
+
+   // In a vector entry's filters, it withholds only that entry's bonus.
+   let search = |filters: Value| {
+      let mut vector = make_similarity("titleVector", &[0], 1.0, 0.5);
+
+      vector["filters"] = filters;
+      list_fused_scores(&dated, json!({ "tokens": { "exact": [ "harbor" ] }, "vectors": [ vector ] }))
+   };
+   let all = search(json!([])).await;
+   let filtered = search(json!([excluded])).await;
+
+   assert_eq!(filtered.len(), 4);
+
+   for (id, lost) in [("old", 0.0), ("mid", 1.0), ("new", 1.0), ("undated", 0.0)] {
+      assert!((all[id] - filtered[id] - lost).abs() < 1e-9, "{id}");
+   }
+
+   let (sort_schema, sort_documents) = get_sort_engine_input();
+   let numbered = build_engine_with(sort_schema, &sort_documents).await;
+   let excluded = json!({ "field": "year", "noneInRanges": [ { "gte": 2000, "lte": 2005 }, { "gte": 2010, "lte": 2010 } ] });
+
+   assert_eq!(list_sorted(&numbered, json!({ "tokens": { "exact": [ "storm" ] }, "filters": [ excluded ] })).await, vec!["e"]);
+
+   for filter in [
+      json!({ "field": "year", "noneInRanges": [ { "gte": 2000 } ], "orMissing": true }),
+      json!({ "field": "year", "noneInRanges": [ { "gte": 2000 } ], "lt": 2010 }),
+      json!({ "field": "year", "noneInRanges": [] }),
+      json!({ "field": "year", "noneInRanges": [ {} ] }),
+      json!({ "field": "year", "noneInRanges": [ { "gte": "2000" } ] }),
+      json!({ "field": "tag", "noneInRanges": [ { "gte": 2000 } ] }),
+      json!({ "field": "tag", "anyOf": [ "x" ], "noneInRanges": [ { "gt": 2001 } ] }),
+      json!({ "field": "year", "noneOf": [ "x" ], "noneInRanges": [ { "gt": 2001 } ] }),
+   ] {
+      let request = json!({ "index": "test", "tokens": { "exact": [ "storm" ] }, "filters": [ filter ] });
+
+      assert!(numbered.search(serde_json::from_value(request).unwrap()).await.is_err(), "{filter}");
+   }
+
+   let mixed = json!({ "field": "tag", "anyOf": [ "x" ], "noneInRanges": [ { "gt": 2001 } ] });
+   let request = json!({ "index": "test", "tokens": { "exact": [ "storm" ] }, "filters": [ mixed ] });
+   let error = numbered.search(serde_json::from_value(request).unwrap()).await.unwrap_err().to_string();
+
+   assert!(error.contains("a noneInRanges filter takes no anyOf, noneOf, or startsWith: tag"), "{error}");
+}
+
+#[tokio::test]
 async fn a_vector_filter_withholds_only_that_vector_s_bonus() {
    let engine = build_engine(&[
       make_document("plain", "harbor", &[], &[0], &[0]),

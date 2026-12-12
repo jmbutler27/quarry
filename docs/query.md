@@ -716,9 +716,16 @@ The engine never clamps or ignores an out-of-range value.
      to a string passes. The comparison is by bytes. Thus, to match a path and everything
      below it, end the string with the path separator. A `date` or `number` field takes
      any of `gt`, `gte`, `lt`, and `lte`. Dates are ISO 8601 as in upsert operations
-     ([Producers](producers.md)). A document with no value fails an `anyOf`, `startsWith`,
-     or range filter, unless the filter has `orMissing: true`. A `noneOf` filter already
-     passes such a document, so it takes no `orMissing`. A filter can also name an entry
+     ([Producers](producers.md)). It can take `noneInRanges` instead: from 1 to 100
+     ranges, each with at least one of `gt`, `gte`, `lt`, and `lte`, and a document passes
+     when its value is in none of them. For example, the ranges
+     `[ { "gte": 10, "lte": 20 }, { "gte": 40, "lte": 40 } ]` keep every document whose
+     value is not from 10 to 20 and not 40. A document with no
+     value fails an `anyOf`, `startsWith`, or range filter, unless the filter has
+     `orMissing: true`. A `noneOf` or `noneInRanges` filter already passes such a
+     document, so it takes no `orMissing`. A filter has the same language wherever filters
+     apply: the request's `filters`, and the `filters` of a `vectors` entry and of a
+     `wordLists` entry. A filter can also name an entry
      field, with the keyword tests. The engine tests such a filter on each access entry of
      a document, together with the claims
      ([Permissions](formats/permissions.md#access-entries)).

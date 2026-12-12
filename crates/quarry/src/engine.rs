@@ -454,6 +454,14 @@ mod tests {
       }
    }
 
+   fn add_bounds(value: &mut Value, bounds: &crate::query::request::Bounds) {
+      for (name, bound) in [("gt", bounds.gt), ("gte", bounds.gte), ("lt", bounds.lt), ("lte", bounds.lte)] {
+         if let Some(bound) = bound {
+            value[name] = json!(bound);
+         }
+      }
+   }
+
    fn to_json(request: &NormalizedRequest) -> Value {
       let filters: Vec<Value> = request
          .filters
@@ -471,12 +479,21 @@ mod tests {
             Filter::Range { field, bounds, .. } => {
                let mut value = json!({ "kind": "range", "field": field });
 
-               for (name, bound) in [("gt", bounds.gt), ("gte", bounds.gte), ("lt", bounds.lt), ("lte", bounds.lte)] {
-                  if let Some(bound) = bound {
-                     value[name] = json!(bound);
-                  }
-               }
+               add_bounds(&mut value, bounds);
                value
+            }
+            Filter::NoneInRanges { field, ranges } => {
+               let ranges: Vec<Value> = ranges
+                  .iter()
+                  .map(|bounds| {
+                     let mut range = json!({});
+
+                     add_bounds(&mut range, bounds);
+                     range
+                  })
+                  .collect();
+
+               json!({ "kind": "noneInRanges", "field": field, "ranges": ranges })
             }
          })
          .collect();

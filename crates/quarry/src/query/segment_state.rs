@@ -363,7 +363,7 @@ impl SegmentState {
 
       let column = reader.get_fast_column(field_name, kind).await?;
 
-      if let Filter::Range { .. } = filter {
+      if filter.is_numeric() {
          return Ok(FilterCheck { filter: filter.clone(), column, allowed_ids: None });
       }
 
@@ -547,12 +547,12 @@ impl SegmentState {
          return check.filter.passes_missing();
       };
 
-      let Filter::Range { bounds, .. } = &check.filter else {
+      if !check.filter.is_numeric() {
          return SegmentState::passes_keyword(check, column, ordinal);
-      };
+      }
 
       match column.get_number(ordinal) {
-         Ok(Some(value)) => bounds.contains(value),
+         Ok(Some(value)) => check.filter.keeps_number(value),
          Ok(None) => check.filter.passes_missing(),
          Err(_) => false,
       }

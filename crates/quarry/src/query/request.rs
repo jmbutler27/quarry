@@ -52,7 +52,41 @@ pub struct FilterInput {
    #[serde(default)]
    pub lte: Option<FilterBound>,
    #[serde(default)]
+   pub none_in_ranges: Option<Vec<RangeInput>>,
+   #[serde(default)]
    pub or_missing: Option<bool>,
+}
+
+/// One range of a `noneInRanges` filter.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct RangeInput {
+   #[serde(default)]
+   pub gt: Option<FilterBound>,
+   #[serde(default)]
+   pub gte: Option<FilterBound>,
+   #[serde(default)]
+   pub lt: Option<FilterBound>,
+   #[serde(default)]
+   pub lte: Option<FilterBound>,
+}
+
+impl RangeInput {
+   fn bound_inputs(&self) -> [&Option<FilterBound>; 4] {
+      [&self.gt, &self.gte, &self.lt, &self.lte]
+   }
+}
+
+impl FilterInput {
+   fn bound_inputs(&self) -> [&Option<FilterBound>; 4] {
+      [&self.gt, &self.gte, &self.lt, &self.lte]
+   }
+}
+
+impl FacetRangeInput {
+   fn bound_inputs(&self) -> [&Option<FilterBound>; 4] {
+      [&self.gt, &self.gte, &self.lt, &self.lte]
+   }
 }
 
 /// A facet as a request names it: a fast field, and for a keyword how many values to
@@ -386,20 +420,24 @@ pub struct SearchRequest {
 }
 
 /// A request's filter. With `or_missing`, a document with no value in the field passes too.
+/// `NoneInRanges` excludes the documents whose value is in any of its ranges.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Filter {
    AnyOf { field: String, values: Vec<String>, or_missing: bool },
    NoneOf { field: String, values: Vec<String> },
    StartsWith { field: String, prefixes: Vec<String>, or_missing: bool },
    Range { field: String, bounds: Bounds, or_missing: bool },
+   NoneInRanges { field: String, ranges: Vec<Bounds> },
 }
 
 impl Filter {
    pub fn field(&self) -> &str {
       match self {
-         Filter::AnyOf { field, .. } | Filter::NoneOf { field, .. } | Filter::StartsWith { field, .. } | Filter::Range { field, .. } => {
-            field
-         }
+         Filter::AnyOf { field, .. }
+         | Filter::NoneOf { field, .. }
+         | Filter::StartsWith { field, .. }
+         | Filter::Range { field, .. }
+         | Filter::NoneInRanges { field, .. } => field,
       }
    }
 
@@ -407,7 +445,21 @@ impl Filter {
    pub fn passes_missing(&self) -> bool {
       match self {
          Filter::AnyOf { or_missing, .. } | Filter::StartsWith { or_missing, .. } | Filter::Range { or_missing, .. } => *or_missing,
-         Filter::NoneOf { .. } => true,
+         Filter::NoneOf { .. } | Filter::NoneInRanges { .. } => true,
+      }
+   }
+
+   /// Whether the filter tests a date or number value, not keywords.
+   pub fn is_numeric(&self) -> bool {
+      matches!(self, Filter::Range { .. } | Filter::NoneInRanges { .. })
+   }
+
+   /// Whether a date or number value passes the filter.
+   pub fn keeps_number(&self, value: f64) -> bool {
+      match self {
+         Filter::Range { bounds, .. } => bounds.contains(value),
+         Filter::NoneInRanges { ranges, .. } => !ranges.iter().any(|range| range.contains(value)),
+         _ => false,
       }
    }
 }
@@ -1085,6 +1137,11 @@ fn normalize_filter(filter: &FilterInput, schema: &IndexSchema) -> Result<Filter
    }
 
    let or_missing = filter.or_missing.unwrap_or(false);
+   let has_keyword_test = filter.any_of.is_some() || filter.none_of.is_some() || filter.starts_with.is_some();
+
+   if filter.none_in_ranges.is_some() && has_keyword_test {
+      return Err(invalid(format!("a noneInRanges filter takes no anyOf, noneOf, or startsWith: {}", filter.field)));
+   }
 
    if is_entry_field || matches!(field, Some(FieldDefinition::Keyword(_))) {
       return match (&filter.any_of, &filter.none_of, &filter.starts_with) {
@@ -1103,11 +1160,38 @@ fn normalize_filter(filter: &FilterInput, schema: &IndexSchema) -> Result<Filter
 
    let is_date = matches!(field, Some(FieldDefinition::Date(_)));
 
-   Ok(Filter::Range {
-      field: filter.field.clone(),
-      bounds: to_bounds([&filter.gt, &filter.gte, &filter.lt, &filter.lte], is_date)?,
-      or_missing,
-   })
+   if let Some(ranges) = &filter.none_in_ranges {
+      return normalize_excluded_ranges(filter, ranges, is_date, or_missing);
+   }
+
+   Ok(Filter::Range { field: filter.field.clone(), bounds: to_bounds(filter.bound_inputs(), is_date)?, or_missing })
+}
+
+/// The most ranges one `noneInRanges` filter may exclude. Each candidate document is
+/// tested against every range, so the cap bounds that work.
+const MAX_EXCLUDED_RANGES: usize = 100;
+
+fn normalize_excluded_ranges(filter: &FilterInput, ranges: &[RangeInput], is_date: bool, or_missing: bool) -> Result<Filter> {
+   let field = &filter.field;
+   if filter.bound_inputs().iter().any(|bound| bound.is_some()) {
+      return Err(invalid(format!("a noneInRanges filter takes its bounds in its ranges, not gt, gte, lt, or lte: {field}")));
+   }
+
+   if or_missing {
+      return Err(invalid(format!("a noneInRanges filter already passes a document with no value, so it takes no orMissing: {field}")));
+   }
+
+   if ranges.is_empty() || ranges.len() > MAX_EXCLUDED_RANGES {
+      return Err(invalid(format!("a noneInRanges filter takes from 1 to {MAX_EXCLUDED_RANGES} ranges: {field}")));
+   }
+
+   let bounds = ranges.iter().map(|range| to_bounds(range.bound_inputs(), is_date)).collect::<Result<Vec<_>>>()?;
+
+   if ranges.iter().any(|range| range.bound_inputs().iter().all(|bound| bound.is_none())) {
+      return Err(invalid(format!("each range of a noneInRanges filter needs a bound: {field}")));
+   }
+
+   Ok(Filter::NoneInRanges { field: field.clone(), ranges: bounds })
 }
 
 fn normalize_filters(filters: Option<&[FilterInput]>, schema: &IndexSchema) -> Result<Vec<Filter>> {
@@ -1164,7 +1248,7 @@ fn normalize_facet(facet: &FacetInput, schema: &IndexSchema) -> Result<Facet> {
 
    let ranges = inputs
       .iter()
-      .map(|range| Ok(FacetRange { key: range.key.clone(), bounds: to_bounds([&range.gt, &range.gte, &range.lt, &range.lte], is_date)? }))
+      .map(|range| Ok(FacetRange { key: range.key.clone(), bounds: to_bounds(range.bound_inputs(), is_date)? }))
       .collect::<Result<Vec<_>>>()?;
 
    Ok(Facet { field: field_name, column, is_entry_field: false, kind: FacetKind::Numbers { ranges } })
