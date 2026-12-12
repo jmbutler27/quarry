@@ -11,7 +11,7 @@ use crate::errors::{QuarryError, Result};
 use crate::formats::document_store::Tokens;
 use crate::formats::lexical::dictionary::DictionaryEntry;
 use crate::formats::lexical::pairs::list_neighbor_positions;
-use crate::formats::lexical::postings::{BlockedListHead, POSTINGS_PER_BLOCK};
+use crate::formats::lexical::postings::{BlockedListHead, PostingArrays, POSTINGS_PER_BLOCK};
 use crate::formats::lexical::term_key::get_term_key;
 use crate::formats::token_position::{list_distinct_words, TokenPosition};
 use crate::js_math::{js_max, js_min};
@@ -72,8 +72,33 @@ impl UnitPositions {
    }
 }
 
-/// In proximity mode, queries with more distinct tokens pair only nearby ones.
+/// In proximity mode, queries with more distinct tokens pair only those at most
+/// `MAX_PAIR_DISTANCE` apart.
 const MAX_ALL_PAIRS_TOKENS: usize = 8;
+pub(crate) const MAX_PAIR_DISTANCE: usize = 3;
+
+/// The pairs of `count` distinct words that proximity mode scores, as indexes in order of
+/// first occurrence: every pair, or, past `MAX_ALL_PAIRS_TOKENS` words, those at most
+/// `MAX_PAIR_DISTANCE` apart, so cost stays linear in query length.
+pub(crate) fn list_proximity_pair_indexes(count: usize) -> impl Iterator<Item = (usize, usize)> {
+   let max_gap = if count > MAX_ALL_PAIRS_TOKENS { MAX_PAIR_DISTANCE } else { count };
+
+   (0..count).flat_map(move |i| ((i + 1)..count.min(i + max_gap + 1)).map(move |j| (i, j)))
+}
+
+/// Whether proximity mode pairs only nearby words among `count` distinct words.
+pub(crate) fn is_pairing_nearby(count: usize) -> bool {
+   count > MAX_ALL_PAIRS_TOKENS
+}
+
+/// A pair's proximity at a cost: 1 / (1 + cost), or 0 at `phrase.maxGap` and beyond.
+pub(crate) fn get_pair_proximity(cost: f64, max_gap: f64) -> f64 {
+   if cost < max_gap {
+      1.0 / (1.0 + cost)
+   } else {
+      0.0
+   }
+}
 
 /// Position groups or posting blocks of one list separated by at most this many bytes
 /// share one read.
@@ -210,26 +235,19 @@ fn list_blocks_in_range(head: &BlockedListHead, start: u32, end: u32) -> Vec<usi
 /// distinct words at most three apart in the query, so cost stays linear in query length.
 fn list_proximity_pairs(variant: &str, tokens: &[TokenPosition], max_empty_between: usize) -> Vec<PhrasePair> {
    let distinct = list_distinct_words(tokens);
-   let max_gap = if distinct.len() > MAX_ALL_PAIRS_TOKENS { 3 } else { distinct.len() };
    let neighbors: Vec<_> = list_neighbor_positions(tokens, max_empty_between).collect();
    let is_adjacent = |first: &TokenPosition, second: &TokenPosition| {
       neighbors.iter().any(|(before, after)| before.is_same_word(first) && after.is_same_word(second))
    };
 
-   let mut pairs = Vec::new();
-
-   for i in 0..distinct.len() {
-      for j in (i + 1)..distinct.len().min(i + max_gap + 1) {
-         pairs.push(PhrasePair {
-            variant: variant.to_string(),
-            first: distinct[i].tokens().to_vec(),
-            second: distinct[j].tokens().to_vec(),
-            is_query_adjacent: is_adjacent(distinct[i], distinct[j]),
-         });
-      }
-   }
-
-   pairs
+   list_proximity_pair_indexes(distinct.len())
+      .map(|(i, j)| PhrasePair {
+         variant: variant.to_string(),
+         first: distinct[i].tokens().to_vec(),
+         second: distinct[j].tokens().to_vec(),
+         is_query_adjacent: is_adjacent(distinct[i], distinct[j]),
+      })
+      .collect()
 }
 
 /// Get the cheapest co-occurrence cost of two tokens within one unit, counting a distance
@@ -237,7 +255,7 @@ fn list_proximity_pairs(variant: &str, tokens: &[TokenPosition], max_empty_betwe
 /// minus one when the second follows the first, or the steps themselves when it precedes
 /// it, so an exact in-order neighbor costs 0 and a swapped neighbor costs 1. Two tokens at
 /// one position are not in order, so they cost the same as swapped neighbors.
-fn get_pair_cost(first: &[u32], second: &[u32], step: u32) -> f64 {
+pub(crate) fn get_pair_cost(first: &[u32], second: &[u32], step: u32) -> f64 {
    let steps = |distance: u32| f64::from(distance.div_ceil(step));
    let mut best = f64::INFINITY;
    let mut j = 0;
@@ -494,6 +512,60 @@ async fn read_term_units(segment: &SegmentState, entry: &DictionaryEntry, ranges
    Ok(units)
 }
 
+/// A term's impact, and its positions when the variant keeps them, in each of some units
+/// that hold it, by unit. `units` ascend. Like `read_term_units`, it reads each posting
+/// block and position group the units need once, with close ones sharing a read.
+pub(crate) async fn read_unit_postings(
+   segment: &SegmentState,
+   entry: &DictionaryEntry,
+   units: &[u32],
+   has_positions: bool,
+) -> Result<HashMap<u32, (u8, Vec<u32>)>> {
+   let reader = &segment.reader;
+   let mut found = HashMap::new();
+   let mut pick = |postings: &PostingArrays, group: Option<&Vec<Vec<u32>>>| {
+      for &unit in units {
+         if let Ok(index) = postings.ordinals().binary_search(&unit) {
+            let positions = group.and_then(|group| group.get(index)).cloned().unwrap_or_default();
+
+            found.insert(unit, (postings.impacts()[index], positions));
+         }
+      }
+   };
+
+   if entry.document_frequency as usize <= POSTINGS_PER_BLOCK {
+      let postings = reader.read_posting_list(entry).await?;
+      let is_held = units.iter().any(|unit| postings.ordinals().binary_search(unit).is_ok());
+      let group = match has_positions && is_held {
+         true => Some(reader.read_position_group(entry, 0, entry.position_length as u64, postings.len()).await?),
+         false => None,
+      };
+
+      pick(&postings, group.as_deref());
+      return Ok(found);
+   }
+
+   let head = reader.read_list_head(entry).await?;
+   let mut blocks: Vec<usize> = units.iter().flat_map(|&unit| list_blocks_in_range(&head, unit, unit + 1)).collect();
+
+   blocks.dedup();
+
+   let groups = async {
+      if has_positions {
+         reader.read_position_groups(entry, &head, &blocks, PREFETCH_GAP_BYTES).await.map(Some)
+      } else {
+         Ok(None)
+      }
+   };
+   let (postings, groups) = try_join(reader.read_blocks(entry, &head, &blocks, PREFETCH_GAP_BYTES), groups).await?;
+
+   for block in &blocks {
+      pick(&postings[block], groups.as_ref().and_then(|groups| groups.get(block)).map(|group| group.as_ref()));
+   }
+
+   Ok(found)
+}
+
 /// Merge the unit lists of a word's alternatives: sorted, and with a position that holds
 /// several of them listed once.
 fn merge_units(lists: &[&UnitList]) -> UnitList {
@@ -689,7 +761,7 @@ impl SegmentScorer {
             };
 
             let cost = get_best_unit_cost(first, second, step);
-            let pair_proximity = field.share * if cost < request.phrase.max_gap { 1.0 / (1.0 + cost) } else { 0.0 };
+            let pair_proximity = field.share * get_pair_proximity(cost, request.phrase.max_gap);
 
             if weight * pair_proximity > best.weight * best.proximity {
                let is_in_order = cost == 0.0 && has_adjacent_positions(first, second, step);

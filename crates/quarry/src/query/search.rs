@@ -29,6 +29,7 @@ use crate::query::highlight::{list_highlights, Highlight};
 use crate::query::idf::get_idf;
 use crate::query::keyword_match::{list_keyword_clauses, KeywordClause};
 use crate::query::lexical::{get_score_ceiling, plan_terms, plan_typed_terms, LexicalScore, PlannedTerm};
+use crate::query::match_details::{measure_page, plan_match_details, HitMatchDetails, MatchPlan, MatchSummary, MeasuredHit};
 use crate::query::maxscore::{retrieve_lexical, LexicalContext};
 use crate::query::phrase::{join_synonym_tokens, list_phrase_bonuses, list_phrase_pairs, list_phrase_tokens, PhraseCandidate};
 use crate::query::request::{
@@ -105,6 +106,10 @@ pub struct SearchHit {
    #[serde(skip_serializing_if = "Option::is_none")]
    pub highlights: Option<Vec<Highlight>>,
 
+   /// How the hit's fields match the query's words, when the request asks for details.
+   #[serde(skip_serializing_if = "Option::is_none")]
+   pub match_details: Option<HitMatchDetails>,
+
    /// How many other candidates share the hit's collapse value, when the request
    /// collapses.
    #[serde(skip_serializing_if = "Option::is_none")]
@@ -178,6 +183,10 @@ pub struct SearchResponse {
    /// The words wildcards and repair changed, or would have under `asTyped`.
    #[serde(skip_serializing_if = "Vec::is_empty")]
    pub rewrites: Vec<Rewrite>,
+
+   /// The words, weights, and settings every hit's match details used.
+   #[serde(rename = "matchDetails", skip_serializing_if = "Option::is_none")]
+   pub match_details: Option<MatchSummary>,
    pub reads: ReadCounts,
 }
 
@@ -187,6 +196,7 @@ struct ScopeResult {
    candidates: usize,
    below_floor: bool,
    facets: Vec<FacetCounts>,
+   match_summary: Option<MatchSummary>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1111,6 +1121,7 @@ async fn build_hits(
          stored: StoredFields(stored),
          sort,
          highlights: None,
+         match_details: None,
          collapsed: candidate.collapsed,
          matched_entries: segments[candidate.segment_index].list_matched_entries(candidate.ordinal),
       })
@@ -1394,12 +1405,13 @@ async fn search_in_scope(
    }
 
    let synonym_terms = expand_request(synonyms.as_deref(), request, alternatives);
+   let held_tokens = join_synonym_tokens(request, &synonym_terms);
    let no_synonyms = HashMap::new();
    let phrase_tokens = list_phrase_tokens(request, &synonym_terms);
 
    let is_words_first = request.match_mode == MatchMode::ExactWordsFirst;
 
-   let (lexical, exact, vector, similarity, unknown_word, keyword_hits, word_lists) = futures::try_join!(
+   let (lexical, exact, vector, similarity, unknown_word, keyword_hits, word_lists, match_plan) = futures::try_join!(
       get_lexical_list(&segments, view, request, &synonym_terms),
       async {
          // In exact mode the main list already searches only exact tokens.
@@ -1420,6 +1432,14 @@ async fn search_in_scope(
       find_unknown_word(&segments, view, request),
       list_keyword_clauses(&segments, request),
       try_join_all(request.word_lists.iter().map(|list| get_word_list(view, request, list, &segments, &synonym_terms))),
+      async {
+         // The details' weights rest on the request alone, so their lookups run beside
+         // retrieval.
+         match &request.match_details {
+            Some(details) => plan_match_details(&segments, &view.schema, request, details, &held_tokens).await.map(Some),
+            None => Ok(None),
+         }
+      },
    )?;
 
    let similarity = add_fallback_scores(similarity, view, request);
@@ -1512,21 +1532,37 @@ async fn search_in_scope(
    let page_stop = (request.from + request.k).min(ordered.len());
 
    let page = &ordered[page_start..page_stop];
-   let mut hits = build_hits(page, &segments, view, request).await?;
+   let highlights = async {
+      match &request.highlight {
+         Some(fields) => try_join_all(page.iter().map(|candidate| {
+            let segment = &segments[candidate.segment_index];
 
-   if let Some(fields) = &request.highlight {
-      let tokens = join_synonym_tokens(request, &synonym_terms);
-      let found = try_join_all(page.iter().map(|candidate| {
-         list_highlights(&segments[candidate.segment_index], candidate.ordinal, candidate.best_child_index, fields, &tokens, &view.schema)
-      }))
-      .await?;
-
-      for (hit, highlights) in hits.iter_mut().zip(found) {
-         hit.highlights = Some(highlights);
+            list_highlights(segment, candidate.ordinal, candidate.best_child_index, fields, &held_tokens, &view.schema)
+         }))
+         .await
+         .map(Some),
+         None => Ok(None),
       }
+   };
+   let details = async {
+      match &match_plan {
+         Some(plan) => list_match_details(plan, page, &segments, request, &similarity).await.map(Some),
+         None => Ok(None),
+      }
+   };
+   let (mut hits, highlights, details) = futures::try_join!(build_hits(page, &segments, view, request), highlights, details)?;
+
+   for (hit, highlights) in hits.iter_mut().zip(highlights.into_iter().flatten()) {
+      hit.highlights = Some(highlights);
    }
 
-   Ok(ScopeResult { hits, candidates: candidate_count, below_floor: is_below_floor, facets })
+   for (hit, details) in hits.iter_mut().zip(details.into_iter().flatten()) {
+      hit.match_details = Some(details);
+   }
+
+   let match_summary = match_plan.map(|plan| plan.summary);
+
+   Ok(ScopeResult { hits, candidates: candidate_count, below_floor: is_below_floor, facets, match_summary })
 }
 
 /// Load the candidates' sort values, count them and their facets, then drop those a
@@ -1699,7 +1735,47 @@ async fn browse(segments: &[Arc<SegmentState>], view: &EpochView, request: &Norm
    let page = &sorted[request.from.min(sorted.len())..page_end.min(sorted.len())];
    let hits = build_hits(page, segments, view, request).await?;
 
-   Ok(ScopeResult { hits, candidates: documents.len(), below_floor: false, facets })
+   Ok(ScopeResult { hits, candidates: documents.len(), below_floor: false, facets, match_summary: None })
+}
+
+/// Measure each returned hit's match (docs/query.md#match-details). A similarity vector
+/// measures a hit that its list found.
+async fn list_match_details(
+   plan: &MatchPlan,
+   page: &[Candidate],
+   segments: &[Arc<SegmentState>],
+   request: &NormalizedRequest,
+   similarity: &[Vec<VectorScore>],
+) -> Result<Vec<HitMatchDetails>> {
+   let found: Vec<HashMap<(usize, u32), f64>> =
+      similarity.iter().map(|scores| scores.iter().map(|score| ((score.segment_index, score.ordinal), score.score)).collect()).collect();
+
+   let hits = page
+      .iter()
+      .map(|candidate| {
+         let key = (candidate.segment_index, candidate.ordinal);
+         let vectors = request
+            .vectors
+            .iter()
+            .zip(&found)
+            .filter_map(|(vector, scores)| {
+               let score = scores.get(&key)?;
+
+               Some((vector.query.field.clone(), ((score - vector.floor) / (1.0 - vector.floor)).max(0.0)))
+            })
+            .collect();
+
+         MeasuredHit {
+            segment: &segments[candidate.segment_index],
+            segment_index: candidate.segment_index,
+            ordinal: candidate.ordinal,
+            best_child: candidate.best_child_index,
+            vectors,
+         }
+      })
+      .collect();
+
+   measure_page(plan, hits).await
 }
 
 /// Run one query against one epoch (docs/query.md and docs/ranking.md).
@@ -1715,6 +1791,12 @@ pub async fn search_epoch(context: &SearchContext, view: &EpochView, request: No
    .await?;
    let request = &rewritten.request;
    let mut hits = found.hits;
+   let mut match_summary = found.match_summary;
+
+   // Words are named by their index in the request as sent, as highlights name them.
+   for word in match_summary.iter_mut().flat_map(|summary| summary.words.iter_mut().chain(summary.omitted.iter_mut())) {
+      word.index = get_typed_index(&rewritten.rewrites, &word.variant, word.index);
+   }
 
    for highlight in hits.iter_mut().flat_map(|hit| hit.highlights.iter_mut().flatten()) {
       for word in &mut highlight.words {
@@ -1732,6 +1814,7 @@ pub async fn search_epoch(context: &SearchContext, view: &EpochView, request: No
       below_floor: found.below_floor,
       facets: found.facets,
       rewrites: rewritten.rewrites,
+      match_details: match_summary,
       reads: ReadCounts::from_stats(&stats),
    })
 }
@@ -1753,6 +1836,7 @@ mod tests {
          stored: StoredFields(vec![("title".to_string(), serde_json::json!("T")), ("a".to_string(), serde_json::json!(1))]),
          sort: None,
          highlights: None,
+         match_details: None,
          collapsed: None,
          matched_entries: None,
       };

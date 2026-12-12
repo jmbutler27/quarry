@@ -27,22 +27,24 @@ struct ValueField<'a> {
    has_positions: bool,
 }
 
-/// A document's values that hold exactly `count` distinct words, as half-open position
-/// ranges. The column lists each value's first position and word count, and a value ends
-/// where the next one starts.
-fn list_fitting_values(mut spans: impl Iterator<Item = u32>, count: u32) -> Vec<(u32, u32)> {
+/// A document's values as half-open position ranges with their distinct word counts. The
+/// value span column lists each value's first position and word count, and a value ends
+/// where the next one starts (docs/formats/fast-values.md#value-spans).
+pub(crate) fn list_value_ranges(mut spans: impl Iterator<Item = u32>) -> impl Iterator<Item = (u32, u32, u32)> {
    let mut values = std::iter::from_fn(move || Some((spans.next()?, spans.next()?))).peekable();
-   let mut fitting = Vec::new();
 
-   while let Some((start, words)) = values.next() {
+   std::iter::from_fn(move || {
+      let (start, words) = values.next()?;
       let end = values.peek().map_or(u32::MAX, |&(next, _)| next);
 
-      if words == count {
-         fitting.push((start, end));
-      }
-   }
+      Some((start, end, words))
+   })
+}
 
-   fitting
+/// A document's values that hold exactly `count` distinct words, as half-open position
+/// ranges.
+fn list_fitting_values(spans: impl Iterator<Item = u32>, count: u32) -> Vec<(u32, u32)> {
+   list_value_ranges(spans).filter(|&(_, _, words)| words == count).map(|(start, end, _)| (start, end)).collect()
 }
 
 /// Give a word a position of its own, moving a word that holds the position to another

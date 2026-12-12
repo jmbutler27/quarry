@@ -321,13 +321,13 @@ pub fn get_score_ceiling(terms: &[PlannedTerm], request: &NormalizedRequest, sch
 }
 
 #[derive(Clone, Copy, Default)]
-struct UnitCounts {
+pub(crate) struct UnitCounts {
    document: f64,
    child: f64,
 }
 
 impl UnitCounts {
-   fn get(&self, unit: Unit) -> f64 {
+   pub(crate) fn get(&self, unit: Unit) -> f64 {
       match unit {
          Unit::Document => self.document,
          Unit::Child => self.child,
@@ -335,7 +335,7 @@ impl UnitCounts {
    }
 }
 
-fn count_units(segments: &[Arc<SegmentState>]) -> UnitCounts {
+pub(crate) fn count_units(segments: &[Arc<SegmentState>]) -> UnitCounts {
    segments.iter().fold(UnitCounts::default(), |counts, segment| UnitCounts {
       document: counts.document + segment.reader.entry.doc_count as f64,
       child: counts.child + segment.reader.entry.child_count as f64,

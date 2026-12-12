@@ -186,6 +186,17 @@ async fn highlight_words_name_the_typed_word_a_split_replaced() {
 }
 
 #[tokio::test]
+async fn match_details_name_the_typed_words_a_split_replaced() {
+   let engine = build_engine(&get_repair_corpus()).await;
+   let response =
+      search(&engine, json!({ "tokens": { "exact": [ "오늘날씨", "해설" ] }, "repair": repair(json!({})), "matchDetails": {} })).await;
+   let summary = serde_json::to_value(&response.match_details).unwrap();
+   let indexes: Vec<&Value> = summary["words"].as_array().unwrap().iter().map(|word| &word["index"]).collect();
+
+   assert_eq!(indexes, vec![&json!(0), &json!(0), &json!(1)]);
+}
+
+#[tokio::test]
 async fn skipped_words_words_with_digits_and_short_words_are_never_repaired() {
    let engine = build_engine(&get_repair_corpus()).await;
 

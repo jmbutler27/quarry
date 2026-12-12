@@ -82,6 +82,17 @@ pub struct HighlightInput {
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct MatchDetailsInput {
+   #[serde(default)]
+   pub fields: Option<Vec<String>>,
+   #[serde(default)]
+   pub max_words: Option<f64>,
+   #[serde(default)]
+   pub rank_by: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SortInput {
    pub field: String,
    #[serde(default)]
@@ -312,6 +323,8 @@ pub struct SearchRequest {
    pub search_after: Option<Vec<serde_json::Value>>,
    #[serde(default)]
    pub highlight: Option<HighlightInput>,
+   #[serde(default)]
+   pub match_details: Option<MatchDetailsInput>,
    #[serde(default)]
    pub collapse: Option<CollapseInput>,
    #[serde(default)]
@@ -669,6 +682,9 @@ pub struct NormalizedRequest {
    /// The text fields to report highlight positions in, when the request asks for them.
    pub highlight: Option<Vec<String>>,
 
+   /// What to measure of each returned hit's match, when the request asks for it.
+   pub match_details: Option<MatchDetails>,
+
    /// The fast keyword field whose values results are collapsed by, one result per value.
    pub collapse: Option<String>,
    pub claims: Vec<Claim>,
@@ -716,6 +732,78 @@ pub struct NormalizedRequest {
    /// How many documents the vector list keeps: at most `depth`, so a deep word list can
    /// run beside a shallow vector list.
    pub vector_depth: usize,
+}
+
+/// What a request's match details measure (docs/query.md#match-details).
+#[derive(Debug, Clone, PartialEq)]
+pub struct MatchDetails {
+   /// The text fields to measure.
+   pub fields: Vec<String>,
+
+   /// The most words the measures use, and the field variant whose weights rank them.
+   pub word_limit: Option<WordLimit>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct WordLimit {
+   pub max_words: usize,
+   pub field: String,
+   pub variant: String,
+}
+
+/// The most words match details can be limited to.
+pub const MAX_MATCH_DETAIL_WORDS: usize = 64;
+
+/// Resolve `matchDetails`: by default, the searched fields, then each extra word list's
+/// fields, each once.
+fn resolve_match_details(
+   request: &SearchRequest,
+   schema: &IndexSchema,
+   fields: &[String],
+   word_lists: &[WordList],
+   tokens: &Tokens,
+) -> Result<Option<MatchDetails>> {
+   let Some(input) = &request.match_details else {
+      return Ok(None);
+   };
+   let mut measured: Vec<String> = Vec::new();
+   let named =
+      input.fields.clone().unwrap_or_else(|| fields.iter().chain(word_lists.iter().flat_map(|list| &list.fields)).cloned().collect());
+
+   for field in named {
+      if !measured.contains(&field) {
+         measured.push(field);
+      }
+   }
+
+   if let Some(name) = measured.iter().find(|name| schema.as_text(name).is_none()) {
+      return Err(invalid(format!("matchDetails fields must be text fields: {name}")));
+   }
+
+   let word_limit = match (input.max_words, &input.rank_by) {
+      (None, None) => None,
+      (Some(max_words), Some(rank_by)) => Some(resolve_word_limit(max_words, rank_by, schema, tokens)?),
+      _ => return Err(invalid("matchDetails needs maxWords and rankBy together")),
+   };
+
+   Ok(Some(MatchDetails { fields: measured, word_limit }))
+}
+
+fn resolve_word_limit(max_words: f64, rank_by: &str, schema: &IndexSchema, tokens: &Tokens) -> Result<WordLimit> {
+   let is_known = |field: &str, variant: &str| schema.as_text(field).is_some_and(|text| text.variants.contains_key(variant));
+   let Some((field, variant)) = rank_by.rsplit_once('.').filter(|(field, variant)| is_known(field, variant)) else {
+      return Err(invalid(format!("matchDetails.rankBy must name a text field's variant as field.variant: {rank_by}")));
+   };
+
+   if max_words.fract() != 0.0 || !(1.0..=MAX_MATCH_DETAIL_WORDS as f64).contains(&max_words) {
+      return Err(invalid(format!("matchDetails.maxWords must be an integer from 1 to {MAX_MATCH_DETAIL_WORDS}")));
+   }
+
+   if !tokens.contains_key(variant) {
+      return Err(invalid(format!("matchDetails.rankBy names a variant the request sends no tokens for: {variant}")));
+   }
+
+   Ok(WordLimit { max_words: max_words as usize, field: field.to_string(), variant: variant.to_string() })
 }
 
 fn invalid(message: impl Into<String>) -> QuarryError {
@@ -1615,6 +1703,7 @@ pub fn normalize_request(request: &SearchRequest, schema: &IndexSchema) -> Resul
       check_recency_rule(schema, rule).map_err(invalid)?;
    }
 
+   let match_details = resolve_match_details(request, schema, &fields, &word_lists, &tokens)?;
    let rule = request.recency.as_ref().or(defaults.recency.as_ref());
    let recency = rule.map(RecencyOptions::from_rule).or_else(|| schema.adjustments.recency.as_ref().map(RecencyOptions::from_adjustment));
    let prefix = resolve_prefix(request)?;
@@ -1633,6 +1722,7 @@ pub fn normalize_request(request: &SearchRequest, schema: &IndexSchema) -> Resul
       sort,
       search_after,
       highlight,
+      match_details,
       collapse,
       claims: request.claims.clone().unwrap_or_default(),
       phrase: resolve_phrase(request, schema),
