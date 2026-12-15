@@ -250,8 +250,10 @@ cost. A host whose instances have local disk can wrap the serving tier in a loca
      before any rescore matrix, because the probe scan makes most of the requests of a
      vector query.
    * **It copies in the background and leaves the network to the queries.** One task
-     copies the queued objects one at a time. It uses large ranged reads, with only a few
-     in flight. Thus the copy leaves the network to the queries that run at the same time.
+     copies the queued objects, in order. It uses large ranged reads, with only `streams`
+     of them in flight for all the objects together. Thus the copy leaves the network to
+     the queries that run at the same time. Small objects are copied several at once,
+     because each one is a whole request.
    * **It answers from a copy only when the copy is whole.** Until then, every read goes
      to the store, so no query reads a partial copy. After that, every ranged read of the
      object comes from the local file. The first such read opens the file, and later reads
@@ -269,6 +271,21 @@ Without query counts, the replica copies every chosen object on its first read a
 room by least-recent read. This is a good fit for a worker that serves one index for some
 time. A worker that many indexes share gives the replica their query counts
 ([sharing one worker](#sharing-one-worker-across-many-indexes)).
+
+**Whole indexes.** A host can also choose which indexes to keep whole on local disk, for a
+long-lived process that serves many indexes:
+
+   * `copy_index` queues copies of all the objects that the host names, whatever their
+     suffixes and query counts. The objects of a new epoch of a local index go first, then
+     the indexes that the host chose, then the indexes that their queries chose. The host
+     can pin them.
+   * `count_missing` tells whether an epoch is whole on local disk.
+   * `retain_index` removes the copies that a new epoch no longer needs, or every copy of
+     an index.
+   * With the eviction order `LeastRecentlyQueried`, the replica makes room by removing
+     every copy of the index queried longest ago. It does this only for an index queried
+     since then, and never removes a pinned copy. `take_evicted` names the indexes that
+     lost their copies.
 
 The replica stays for the life of the instance. It keeps its copies in a subfolder of its
 own, `quarry-replica`, of the folder that the host gives it. It starts empty: it removes

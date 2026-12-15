@@ -10,19 +10,26 @@
 //! only objects of indexes queried often enough recently, and makes room by removing the
 //! copies of indexes queried less than the one that needs it, so a rarely searched index
 //! never displaces a popular one.
+//!
+//! A host can also decide itself which indexes to keep whole on local disk, and copy each
+//! with `copy_index`. With `Eviction::LeastRecentlyQueried`, such a replica makes room by
+//! removing every copy of the index queried longest ago.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::File;
 use std::os::unix::fs::FileExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use bytes::Bytes;
-use futures::stream::{self, StreamExt, TryStreamExt};
+use futures::stream::{self, FuturesUnordered, StreamExt, TryStreamExt};
+use serde::Serialize;
 use sha2::{Digest, Sha256};
+use tokio::sync::{Notify, Semaphore};
 
+use crate::build::log::get_key_index;
 use crate::cache::index_heat::IndexHeat;
 use crate::errors::{QuarryError, Result};
 use crate::metrics::read_context::record_local_read;
@@ -40,8 +47,41 @@ const RETRY_AFTER: Duration = Duration::from_secs(30);
 /// of copies, but a few hundred copies take nearly all of an index's reads.
 pub const DEFAULT_MAX_OPEN_COPIES: usize = 256;
 
+/// The parts that one full ranged read of a copy counts as.
+const UNITS_PER_STREAM: u32 = 8;
+const MAX_STREAMS: usize = 1024;
+
+/// How often a copy that needs room looks whether another has freed some.
+const DELETE_POLL: Duration = Duration::from_millis(5);
+
 /// The subfolder of `ReplicaOptions::directory` that holds the copies.
 const SUBFOLDER: &str = "quarry-replica";
+
+/// Which copies a replica with query counts removes first to make room.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Eviction {
+   /// One copy at a time, of the index with the lowest decayed query count, and only for an
+   /// index with a higher one.
+   #[default]
+   LeastQueried,
+
+   /// Every copy of the index queried longest ago, and only for an index queried since.
+   LeastRecentlyQueried,
+}
+
+/// Why a host copies a whole index, which decides what is copied first: the objects of a
+/// new epoch of an index that is already local, since searches wait for them to move to
+/// that epoch; then the indexes the host chose; then those that their queries chose.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CopyReason {
+   NewEpoch,
+   Chosen,
+   Queried,
+}
+
+impl CopyReason {
+   const COUNT: usize = 3;
+}
 
 pub struct ReplicaOptions {
    /// The folder in which the store keeps its own subfolder, `quarry-replica`. Only the
@@ -51,7 +91,9 @@ pub struct ReplicaOptions {
    pub max_bytes: u64,
    /// Bytes per ranged read while copying.
    pub chunk_bytes: u64,
-   /// Ranged reads in flight while copying, kept low so copies leave queries the network.
+   /// Full ranged reads in flight while copying, at most 1,024, kept low so copies leave
+   /// queries the network. A smaller read counts for as much of one as it is, down to an
+   /// eighth, so that small objects, which wait more than they load, go several at once.
    pub streams: usize,
    /// Key suffixes of the objects to copy, most wanted first: a copy of an object whose
    /// suffix comes earlier starts before one whose suffix comes later.
@@ -61,6 +103,8 @@ pub struct ReplicaOptions {
    pub heat: Option<Arc<IndexHeat>>,
    /// With `heat`, the decayed query count an index needs before its objects are copied.
    pub min_queries: f64,
+   /// With `heat`, which copies are removed first to make room.
+   pub eviction: Eviction,
    /// The most copies kept open between reads.
    pub max_open_copies: usize,
 }
@@ -84,50 +128,217 @@ impl ReplicaOptions {
          suffixes: VECTOR_SUFFIXES.iter().map(|suffix| suffix.to_string()).collect(),
          heat: None,
          min_queries: DEFAULT_MIN_QUERIES,
+         eviction: Eviction::default(),
          max_open_copies: DEFAULT_MAX_OPEN_COPIES,
       }
    }
 }
 
-enum Entry {
+/// The shared name of an object: every map and queue that names it holds the same text.
+type Key = Arc<str>;
+
+enum Status {
    Queued,
    Copying,
    // A read opens the copy's file and keeps it open for later reads, up to
    // `max_open_copies`. Reads use `pread`, not a map of the file: when memory is short, a
    // map's page faults read ahead and push out pages that other reads need.
-   Ready { size: u64, last_read: u64, file: Option<Arc<File>> },
+   Ready { size: u64, last_read: u64, copy: u64, file: Option<Arc<File>> },
    Failed { at: Instant },
+}
+
+struct Entry {
+   status: Status,
+
+   /// The object's size, when a host gave it.
+   size: Option<u64>,
+
+   /// Whether the copy is never removed to make room for another index's.
+   is_pinned: bool,
+
+   /// Whether the host gave up the object while its copy ran, so that the copy goes when it
+   /// ends.
+   is_dropped: bool,
+}
+
+/// The entries of one index, so that work on an index does not look at every other.
+#[derive(Default)]
+struct IndexKeys {
+   keys: HashSet<Key>,
+
+   /// How many of them are ready and not pinned, which eviction can remove.
+   removable: usize,
+
+   /// The bytes of the copies that are pinned, with those that wait or run, when their size
+   /// is known.
+   pinned_bytes: u64,
+}
+
+/// What the copier does next.
+enum Step {
+   Copy(Key, Option<u64>),
+   Delete,
+
+   /// Nothing is queued, and copies still run.
+   Wait,
+   Stop,
 }
 
 #[derive(Default)]
 struct State {
-   entries: HashMap<String, Entry>,
-   /// Keys a host seeded, copied ahead of every suffix's queue.
-   seeds: VecDeque<String>,
-   /// Every seeded key, with its size when the host knew it. Their copies are pinned:
-   /// never removed for another key's.
-   seeded: HashMap<String, Option<u64>>,
-   queues: Vec<VecDeque<String>>,
+   entries: HashMap<Key, Entry>,
+
+   /// The entries by the index of their keys; those of no index are under "".
+   by_index: HashMap<String, IndexKeys>,
+
+   /// Keys to copy, in the order of the queues: one for each `CopyReason`, and then one for
+   /// each suffix. A key whose entry is no longer queued is passed over.
+   queues: Vec<VecDeque<Key>>,
+
+   /// The indexes that lost copies to make room since a host last asked.
+   evicted: HashSet<String>,
+
+   /// Files to delete, with their sizes, which count as used until they are gone.
+   garbage: Vec<(PathBuf, u64)>,
+
+   /// The bytes of files that are being deleted now.
+   deleting: u64,
+
+   /// The bytes of the copies, of those being made, and of `garbage` and `deleting`.
    bytes: u64,
+   ready: usize,
+   pending: usize,
+   copied_bytes: u64,
+   failed_copies: u64,
    reads: u64,
+
+   /// Copies started. Each has a number, which names its file, so that the delete of an old
+   /// copy never meets a new copy of the same key.
+   copies: u64,
+
    /// The keys whose copies are open, so that closing some does not look at every copy.
-   open: HashSet<String>,
+   open: HashSet<Key>,
    is_copying: bool,
 }
 
-impl State {
-   /// Remove a ready copy's entry, its bytes, and its open file; its size, or `None` when
-   /// the key has no ready copy.
-   fn remove_ready(&mut self, key: &str) -> Option<u64> {
-      let Some(Entry::Ready { size, .. }) = self.entries.get(key) else {
-         return None;
-      };
-      let size = *size;
+/// The name that `State::by_index` has for a key's index.
+fn get_group(key: &str) -> &str {
+   get_key_index(key).unwrap_or_default()
+}
 
+impl State {
+   /// Change an entry, and keep the counts that depend on its status and its pin.
+   fn update(&mut self, key: &str, change: impl FnOnce(&mut Entry)) {
+      let Some(entry) = self.entries.get_mut(key) else {
+         return;
+      };
+      let count = |entry: &Entry| {
+         let (is_ready, size) = match entry.status {
+            Status::Ready { size, .. } => (true, size),
+            Status::Queued | Status::Copying => (false, entry.size.unwrap_or(0)),
+            Status::Failed { .. } => (false, 0),
+         };
+         let is_pending = matches!(entry.status, Status::Queued | Status::Copying);
+
+         (is_ready, is_pending, is_ready && !entry.is_pinned, if entry.is_pinned { size } else { 0 })
+      };
+      let before = count(entry);
+
+      change(entry);
+
+      let after = count(entry);
+
+      self.ready = self.ready + usize::from(after.0) - usize::from(before.0);
+      self.pending = self.pending + usize::from(after.1) - usize::from(before.1);
+
+      if let Some(group) = self.by_index.get_mut(get_group(key)) {
+         group.removable = group.removable + usize::from(after.2) - usize::from(before.2);
+         group.pinned_bytes = group.pinned_bytes + after.3 - before.3;
+      }
+   }
+
+   /// Whether a key needs a copy queued: it has none, or its last copy failed a while ago.
+   fn is_wanted(&self, key: &str) -> bool {
+      match self.entries.get(key) {
+         None => true,
+         Some(Entry { status: Status::Failed { at }, .. }) => at.elapsed() >= RETRY_AFTER,
+         Some(_) => false,
+      }
+   }
+
+   /// Queue a copy of a key that needs one. A pin that the key had stays.
+   fn add_queued(&mut self, key: &str, size: Option<u64>, queue: usize) {
+      let key: Key = match self.entries.get_key_value(key) {
+         Some((key, _)) => key.clone(),
+         None => {
+            let key: Key = key.into();
+
+            self.by_index.entry(get_group(&key).to_string()).or_default().keys.insert(key.clone());
+            self
+               .entries
+               .insert(key.clone(), Entry { status: Status::Failed { at: Instant::now() }, size, is_pinned: false, is_dropped: false });
+            key
+         }
+      };
+
+      self.update(&key, |entry| {
+         entry.status = Status::Queued;
+         entry.size = size.or(entry.size);
+      });
+      self.queues[queue].push_back(key);
+   }
+
+   fn set_pinned(&mut self, key: &str, is_pinned: bool) {
+      self.update(key, |entry| entry.is_pinned = is_pinned);
+   }
+
+   /// Keep the copy that runs now for a key, also when the host gave it up before.
+   fn keep(&mut self, key: &str) {
+      self.update(key, |entry| entry.is_dropped = false);
+   }
+
+   fn is_dropped(&self, key: &str) -> bool {
+      self.entries.get(key).is_some_and(|entry| entry.is_dropped)
+   }
+
+   /// Forget an entry. Returns the number and the size of its copy, when it was ready, whose
+   /// file the caller must leave for the copier to delete.
+   #[must_use]
+   fn remove(&mut self, key: &str) -> Option<(u64, u64)> {
+      // As a failed copy, the entry is in no count.
+      let mut ready = None;
+
+      self.update(key, |entry| {
+         if let Status::Ready { size, copy, .. } = entry.status {
+            ready = Some((copy, size));
+         }
+         entry.status = Status::Failed { at: Instant::now() };
+      });
       self.entries.remove(key);
       self.open.remove(key);
-      self.bytes -= size;
-      Some(size)
+
+      let group = get_group(key);
+
+      if let Some(keys) = self.by_index.get_mut(group) {
+         keys.keys.remove(key);
+
+         if keys.keys.is_empty() {
+            self.by_index.remove(group);
+         }
+      }
+
+      ready
+   }
+
+   /// The keys of an index that `is_chosen` takes.
+   fn list_keys(&self, index: &str, is_chosen: impl Fn(&Key, &Entry) -> bool) -> Vec<Key> {
+      let keys = self.by_index.get(index).into_iter().flat_map(|group| &group.keys);
+
+      keys.filter(|key| self.entries.get(*key).is_some_and(|entry| is_chosen(key, entry))).cloned().collect()
+   }
+
+   fn has_work(&self) -> bool {
+      !self.garbage.is_empty() || self.queues.iter().any(|queue| !queue.is_empty())
    }
 
    /// Close the tenth of the open copies that were read least recently, so that a worker
@@ -135,18 +346,18 @@ impl State {
    /// A read that holds a closed copy's file finishes.
    fn close_least_recent(&mut self) {
       let entries = &self.entries;
-      let get_last_read = |key: &String| match entries.get(key) {
-         Some(Entry::Ready { last_read, .. }) => *last_read,
+      let get_last_read = |key: &Key| match entries.get(key).map(|entry| &entry.status) {
+         Some(Status::Ready { last_read, .. }) => *last_read,
          _ => 0,
       };
-      let mut oldest_first: Vec<(u64, String)> = self.open.iter().map(|key| (get_last_read(key), key.clone())).collect();
+      let mut oldest_first: Vec<(u64, Key)> = self.open.iter().map(|key| (get_last_read(key), key.clone())).collect();
 
       oldest_first.sort_unstable();
 
       for (_, key) in oldest_first.into_iter().take(self.open.len().div_ceil(10)) {
          self.open.remove(&key);
 
-         if let Some(Entry::Ready { file, .. }) = self.entries.get_mut(&key) {
+         if let Some(Entry { status: Status::Ready { file, .. }, .. }) = self.entries.get_mut(&key) {
             *file = None;
          }
       }
@@ -157,14 +368,25 @@ struct Shared {
    inner: Arc<dyn BlobStore>,
    options: ReplicaOptions,
    state: Mutex<State>,
+
+   /// The network, and the memory, that copies may use, in `UNITS_PER_STREAM` for each stream.
+   network: Semaphore,
+
+   /// Tells the copier of new work while it waits for copies that run.
+   has_work: Notify,
 }
 
 /// What a replica holds, for reporting.
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ReplicaStats {
    pub ready_objects: usize,
    pub ready_bytes: u64,
    pub pending_objects: usize,
+
+   /// Bytes copied, and copies that failed or did not fit, since the replica was made.
+   pub copied_bytes: u64,
+   pub failed_copies: u64,
 }
 
 pub struct ReplicaStore {
@@ -173,14 +395,16 @@ pub struct ReplicaStore {
 
 impl ReplicaStore {
    pub fn new(inner: Arc<dyn BlobStore>, options: ReplicaOptions) -> Result<ReplicaStore> {
-      let options = ReplicaOptions { directory: options.directory.join(SUBFOLDER), ..options };
+      let options =
+         ReplicaOptions { directory: options.directory.join(SUBFOLDER), streams: options.streams.clamp(1, MAX_STREAMS), ..options };
       let _ = std::fs::remove_dir_all(&options.directory);
 
       std::fs::create_dir_all(&options.directory).map_err(to_error)?;
 
-      let state = State { queues: options.suffixes.iter().map(|_| VecDeque::new()).collect(), ..State::default() };
+      let state = State { queues: vec![VecDeque::new(); CopyReason::COUNT + options.suffixes.len()], ..State::default() };
+      let network = Semaphore::new(options.streams * UNITS_PER_STREAM as usize);
 
-      Ok(ReplicaStore { shared: Arc::new(Shared { inner, options, state: Mutex::new(state) }) })
+      Ok(ReplicaStore { shared: Arc::new(Shared { inner, options, state: Mutex::new(state), network, has_work: Notify::new() }) })
    }
 
    /// Queue copies of these keys, with their sizes when known, in order, ahead of any a
@@ -192,45 +416,97 @@ impl ReplicaStore {
       let mut state = self.shared.lock();
 
       for (key, size) in keys {
-         if !is_wanted(&state, &key) {
-            continue;
+         state.keep(&key);
+
+         if state.is_wanted(&key) {
+            state.add_queued(&key, size, CopyReason::Chosen as usize);
+            state.set_pinned(&key, true);
          }
-         state.entries.insert(key.clone(), Entry::Queued);
-         state.seeds.push_back(key.clone());
-         state.seeded.insert(key, size);
       }
       self.shared.start_copier(state);
    }
 
-   /// [`seed`](Self::seed) for indexes that a host seeded before: the keys under
-   /// `prefixes` that an earlier seed pinned and that `keys` no longer names lose their
-   /// copies, so that the objects of an epoch that a merge replaced leave room for those
-   /// of the new one. A read of a removed copy goes to the store.
-   pub fn reseed(&self, prefixes: &[String], keys: impl IntoIterator<Item = (String, Option<u64>)>) {
+   /// Queue copies of these objects of one index, in order, whatever their suffixes and
+   /// query counts. An object that has a copy, or whose copy is queued, keeps it. With
+   /// `is_pinned`, the copies of all of them are never removed for another index's; without
+   /// it, they are ordinary copies, and lose the pins that they had.
+   pub fn copy_index(&self, objects: &[(String, Option<u64>)], reason: CopyReason, is_pinned: bool) {
+      let mut state = self.shared.lock();
+
+      for (key, size) in objects {
+         state.keep(key);
+
+         if state.is_wanted(key) {
+            state.add_queued(key, *size, reason as usize);
+         }
+         state.set_pinned(key, is_pinned);
+      }
+      self.shared.start_copier(state);
+   }
+
+   /// Whether each of these keys has a whole copy. It stops at the first that has none, so
+   /// give the key that is copied last first.
+   pub fn has_all<'a>(&self, keys: impl IntoIterator<Item = &'a str>) -> bool {
+      let state = self.shared.lock();
+
+      keys.into_iter().all(|key| matches!(state.entries.get(key), Some(Entry { status: Status::Ready { .. }, .. })))
+   }
+
+   /// Whether one of these keys needs its copy asked for again: its last copy failed a while
+   /// ago, or it was removed.
+   pub fn needs_copies<'a>(&self, keys: impl IntoIterator<Item = &'a str>) -> bool {
+      let state = self.shared.lock();
+
+      keys.into_iter().any(|key| state.is_wanted(key))
+   }
+
+   /// The bytes that copies of an index could take, if it displaced every other index whose
+   /// copies are not pinned.
+   pub fn get_room(&self, index: &str) -> u64 {
+      let state = self.shared.lock();
+      let others = state.by_index.iter().filter(|(other, _)| other.as_str() != index);
+
+      self.shared.options.max_bytes.saturating_sub(others.map(|(_, group)| group.pinned_bytes).sum())
+   }
+
+   #[cfg(test)]
+   fn count_missing<'a>(&self, keys: impl IntoIterator<Item = &'a str>) -> usize {
+      keys.into_iter().filter(|key| !self.has_all([*key])).count()
+   }
+
+   /// Remove the copies of an index's objects that `kept` does not name, pinned ones
+   /// included, and forget those that are queued. A copy that runs now stops, or goes when it
+   /// ends.
+   pub fn retain_index(&self, index: &str, kept: &HashSet<&str>) {
+      let mut state = self.shared.lock();
+      let dropped = state.list_keys(index, |key, _| !kept.contains(&**key));
+
+      self.shared.drop_copies(&mut state, &dropped);
+      self.shared.start_copier(state);
+   }
+
+   /// The indexes that lost copies to make room since the last call.
+   pub fn take_evicted(&self) -> Vec<String> {
+      self.shared.lock().evicted.drain().collect()
+   }
+
+   /// [`seed`](Self::seed) for indexes that a host seeded before: the keys of `indexes`
+   /// that an earlier seed pinned and that `keys` no longer names lose their copies, so that
+   /// the objects of an epoch that a merge replaced leave room for those of the new one. A
+   /// read of a removed copy goes to the store.
+   pub fn reseed(&self, indexes: &[String], keys: impl IntoIterator<Item = (String, Option<u64>)>) {
       let keys: Vec<(String, Option<u64>)> = keys.into_iter().collect();
       let kept: HashSet<&str> = keys.iter().map(|(key, _)| key.as_str()).collect();
 
       {
          let mut state = self.shared.lock();
-         let is_dropped = |key: &String| prefixes.iter().any(|prefix| key.starts_with(prefix.as_str())) && !kept.contains(key.as_str());
-         let dropped: Vec<String> = state.seeded.keys().filter(|key| is_dropped(key)).cloned().collect();
 
-         for key in dropped {
-            state.seeded.remove(&key);
+         for index in indexes {
+            let dropped = state.list_keys(index, |key, entry| entry.is_pinned && !kept.contains(&**key));
 
-            // A copy that runs now ends as an ordinary copy, which later copies displace.
-            match state.entries.get(&key) {
-               Some(Entry::Ready { .. }) => {
-                  state.remove_ready(&key);
-                  let _ = std::fs::remove_file(self.shared.get_path(&key, ""));
-               }
-               Some(Entry::Queued) => {
-                  state.entries.remove(&key);
-                  state.seeds.retain(|queued| *queued != key);
-               }
-               _ => {}
-            }
+            self.shared.drop_copies(&mut state, &dropped);
          }
+         self.shared.start_copier(state);
       }
       self.seed(keys);
    }
@@ -242,10 +518,14 @@ impl ReplicaStore {
 
    pub fn get_stats(&self) -> ReplicaStats {
       let state = self.shared.lock();
-      let ready = state.entries.values().filter(|entry| matches!(entry, Entry::Ready { .. })).count();
-      let pending = state.entries.values().filter(|entry| matches!(entry, Entry::Queued | Entry::Copying)).count();
 
-      ReplicaStats { ready_objects: ready, ready_bytes: state.bytes, pending_objects: pending }
+      ReplicaStats {
+         ready_objects: state.ready,
+         ready_bytes: state.bytes,
+         pending_objects: state.pending,
+         copied_bytes: state.copied_bytes,
+         failed_copies: state.failed_copies,
+      }
    }
 }
 
@@ -258,23 +538,44 @@ impl Shared {
       self.options.suffixes.iter().position(|suffix| key.ends_with(suffix.as_str()))
    }
 
-   fn get_path(&self, key: &str, suffix: &str) -> PathBuf {
-      self.options.directory.join(format!("{}{suffix}", hex::encode(Sha256::digest(key.as_bytes()))))
+   fn get_path(&self, key: &str, copy: u64) -> PathBuf {
+      self.options.directory.join(format!("{}-{copy}", hex::encode(Sha256::digest(key.as_bytes()))))
    }
 
-   /// The local copy of a key, if it is whole, marked as just read: its size, and its file
-   /// when it is open.
-   fn get_ready(&self, key: &str) -> Option<(u64, Option<Arc<File>>)> {
+   /// Forget an entry, and leave the file of its copy for the copier to delete.
+   fn drop_entry(&self, state: &mut State, key: &str) {
+      if let Some((copy, size)) = state.remove(key) {
+         state.garbage.push((self.get_path(key, copy), size));
+      }
+   }
+
+   /// Forget these keys: their copies, their queued copies, and their pins. The entry of a
+   /// copy that runs now goes when the copy ends.
+   fn drop_copies(&self, state: &mut State, keys: &[Key]) {
+      for key in keys {
+         match state.entries.get(key) {
+            Some(Entry { status: Status::Copying, .. }) => state.update(key, |entry| {
+               entry.is_pinned = false;
+               entry.is_dropped = true;
+            }),
+            _ => self.drop_entry(state, key),
+         }
+      }
+   }
+
+   /// The local copy of a key, if it is whole, marked as just read: its size, its number, and
+   /// its file when it is open.
+   fn get_ready(&self, key: &str) -> Option<(u64, u64, Option<Arc<File>>)> {
       let mut state = self.lock();
 
       state.reads += 1;
 
       let reads = state.reads;
 
-      match state.entries.get_mut(key) {
-         Some(Entry::Ready { size, last_read, file }) => {
+      match state.entries.get_mut(key).map(|entry| &mut entry.status) {
+         Some(Status::Ready { size, last_read, copy, file }) => {
             *last_read = reads;
-            Some((*size, file.clone()))
+            Some((*size, *copy, file.clone()))
          }
          _ => None,
       }
@@ -283,25 +584,30 @@ impl Shared {
    /// Open a ready copy and keep it open for later reads, closing the least recently read
    /// copies when too many are open; `None` when the copy is gone: a copy can be removed
    /// between the check that it is ready and the read, and the store still has the object.
-   fn open_ready(&self, key: &str) -> Result<Option<Arc<File>>> {
-      let file = match File::open(self.get_path(key, "")) {
+   fn open_ready(&self, key: &str, copy: u64) -> Result<Option<Arc<File>>> {
+      let file = match File::open(self.get_path(key, copy)) {
          Ok(file) => Arc::new(file),
          Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
          Err(err) => return Err(to_error(err)),
       };
       let mut state = self.lock();
 
-      if !matches!(state.entries.get(key), Some(Entry::Ready { file: None, .. })) {
-         return Ok(Some(file));
-      }
-
       if state.open.len() >= self.options.max_open_copies {
          state.close_least_recent();
       }
 
-      if let Some(Entry::Ready { file: kept, .. }) = state.entries.get_mut(key) {
-         *kept = Some(file.clone());
-         state.open.insert(key.to_string());
+      let state = &mut *state;
+      let Some((name, _)) = state.entries.get_key_value(key) else {
+         return Ok(Some(file));
+      };
+      let name = name.clone();
+
+      match state.entries.get_mut(key).map(|entry| &mut entry.status) {
+         Some(Status::Ready { file: kept @ None, copy: current, .. }) if *current == copy => {
+            *kept = Some(file.clone());
+            state.open.insert(name);
+         }
+         _ => {}
       }
 
       Ok(Some(file))
@@ -324,17 +630,21 @@ impl Shared {
 
       let mut state = self.lock();
 
-      if !is_wanted(&state, key) {
+      if !state.is_wanted(key) {
          return;
       }
 
-      state.entries.insert(key.to_string(), Entry::Queued);
-      state.queues[priority].push_back(key.to_string());
+      state.add_queued(key, None, CopyReason::COUNT + priority);
       self.start_copier(state);
    }
 
    fn start_copier(self: &Arc<Self>, mut state: MutexGuard<'_, State>) {
-      if state.is_copying || (state.seeds.is_empty() && state.queues.iter().all(VecDeque::is_empty)) {
+      if !state.has_work() {
+         return;
+      }
+
+      if state.is_copying {
+         self.has_work.notify_one();
          return;
       }
 
@@ -346,54 +656,173 @@ impl Shared {
       tokio::spawn(async move { shared.copy_queued().await });
    }
 
-   fn take_next(&self) -> Option<String> {
+   /// `is_idle` tells that no copy runs, so the copier can stop when nothing is queued.
+   fn take_next(&self, is_idle: bool) -> Step {
       let mut state = self.lock();
-      let next = state.seeds.pop_front().or_else(|| state.queues.iter_mut().find_map(|queue| queue.pop_front()));
 
-      match &next {
-         Some(key) => {
-            state.entries.insert(key.clone(), Entry::Copying);
+      while let Some(key) = state.queues.iter_mut().find_map(VecDeque::pop_front) {
+         if !matches!(state.entries.get(&key), Some(Entry { status: Status::Queued, .. })) {
+            continue;
          }
-         None => state.is_copying = false,
+
+         let size = state.entries.get(&key).and_then(|entry| entry.size);
+
+         state.update(&key, |entry| entry.status = Status::Copying);
+         return Step::Copy(key, size);
       }
-      next
+
+      if !state.garbage.is_empty() {
+         return Step::Delete;
+      }
+
+      if !is_idle {
+         return Step::Wait;
+      }
+
+      state.is_copying = false;
+      Step::Stop
+   }
+
+   /// Delete the files of removed copies, and only then count their bytes as free. Returns
+   /// whether there were any.
+   async fn delete_garbage(&self) -> bool {
+      let (garbage, freed) = {
+         let mut state = self.lock();
+         let garbage = std::mem::take(&mut state.garbage);
+         let freed: u64 = garbage.iter().map(|(_, size)| size).sum();
+
+         state.deleting += freed;
+         (garbage, freed)
+      };
+
+      if garbage.is_empty() {
+         return false;
+      }
+
+      let _ = tokio::task::spawn_blocking(move || {
+         for (path, _) in garbage {
+            let _ = std::fs::remove_file(path);
+         }
+      })
+      .await;
+
+      let mut state = self.lock();
+
+      state.bytes -= freed;
+      state.deleting -= freed;
+      true
    }
 
    async fn copy_queued(self: Arc<Self>) {
-      while let Some(key) = self.take_next() {
-         let entry = match self.copy(&key).await {
-            Ok(Some(size)) => Entry::Ready { size, last_read: self.lock().reads, file: None },
-            Ok(None) | Err(_) => Entry::Failed { at: Instant::now() },
-         };
+      let mut running = FuturesUnordered::new();
 
-         self.lock().entries.insert(key, entry);
+      loop {
+         self.delete_garbage().await;
+
+         if running.len() < self.options.streams * UNITS_PER_STREAM as usize {
+            match self.take_next(running.is_empty()) {
+               Step::Copy(key, size) => {
+                  running.push(self.copy_one(key, size));
+                  continue;
+               }
+               Step::Delete => continue,
+               Step::Stop => return,
+               Step::Wait => {}
+            }
+         }
+
+         tokio::select! {
+            _ = running.next() => {}
+            () = self.has_work.notified() => {}
+         }
       }
    }
 
-   /// Remove copies until `size` more bytes fit for `key`; false when the object cannot fit.
-   /// Copies of the least queried index go first, then the least recently read, and with
-   /// query counts a copy is removed only for an index queried more than its own. Pinned
-   /// copies are never removed, and a pinned key outweighs every other.
-   fn make_room(&self, key: &str, size: u64) -> bool {
+   async fn copy_one(&self, key: Key, size: Option<u64>) {
+      let copied = self.copy(&key, size).await;
+      let mut state = self.lock();
+      let last_read = state.reads;
+      let is_dropped = state.is_dropped(&key);
+      let status = match copied {
+         Ok(Some((size, copy))) => {
+            state.copied_bytes += size;
+            Status::Ready { size, last_read, copy, file: None }
+         }
+         Ok(None) | Err(_) => {
+            state.failed_copies += u64::from(!is_dropped);
+            Status::Failed { at: Instant::now() }
+         }
+      };
+
+      state.update(&key, |entry| entry.status = status);
+
+      if is_dropped {
+         self.drop_entry(&mut state, &key);
+      }
+   }
+
+   /// Remove copies until `size` more bytes fit for `key`, and reserve them; false when the
+   /// object cannot fit. Pinned copies are never removed, and a pinned key outweighs every
+   /// other.
+   async fn make_room(&self, key: &str, size: u64) -> bool {
       if size > self.options.max_bytes {
          return false;
       }
 
-      let mut state = self.lock();
-      let wanted = if state.seeded.contains_key(key) { Some(f64::INFINITY) } else { self.get_key_weight(key) };
+      loop {
+         let has_victims = {
+            let mut state = self.lock();
 
-      while state.bytes + size > self.options.max_bytes {
+            if state.bytes + size <= self.options.max_bytes {
+               state.bytes += size;
+               return true;
+            }
+
+            // Files that are going already can be room enough.
+            let going = state.deleting + state.garbage.iter().map(|(_, size)| size).sum::<u64>();
+
+            match self.options.eviction {
+               _ if state.bytes + size <= self.options.max_bytes + going => true,
+               Eviction::LeastQueried => self.remove_least_queried(&mut state, key, size),
+               Eviction::LeastRecentlyQueried => self.remove_least_recent_index(&mut state, key),
+            }
+         };
+
+         // A copy that the host removed meanwhile makes room as a victim does, and so do the
+         // files that another copy is deleting now.
+         let is_freed = self.delete_garbage().await;
+         let is_deleting = self.lock().deleting > 0;
+
+         if !has_victims && !is_freed && !is_deleting {
+            return false;
+         }
+
+         if !is_freed && is_deleting {
+            tokio::time::sleep(DELETE_POLL).await;
+         }
+      }
+   }
+
+   /// Remove copies of the least queried index first, then the least recently read, until
+   /// `size` more bytes fit for `key`. With query counts, a copy is removed only for an index
+   /// queried more than its own. Returns whether they will fit.
+   fn remove_least_queried(&self, state: &mut State, key: &str, size: u64) -> bool {
+      let is_pinned = state.entries.get(key).is_some_and(|entry| entry.is_pinned);
+      let wanted = if is_pinned { Some(f64::INFINITY) } else { self.get_key_weight(key) };
+      let mut freed: u64 = state.garbage.iter().map(|(_, size)| size).sum();
+
+      while state.bytes + size > self.options.max_bytes + freed {
          let victim = state
             .entries
             .iter()
-            .filter(|(key, _)| !state.seeded.contains_key(*key))
-            .filter_map(|(key, entry)| match entry {
-               Entry::Ready { last_read, .. } => Some((self.get_key_weight(key).unwrap_or(0.0), *last_read, key.clone())),
+            .filter(|(_, entry)| !entry.is_pinned)
+            .filter_map(|(key, entry)| match entry.status {
+               Status::Ready { size, last_read, .. } => Some((self.get_key_weight(key).unwrap_or(0.0), last_read, key.clone(), size)),
                _ => None,
             })
             .min_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
 
-         let Some((weight, _, key)) = victim else {
+         let Some((weight, _, victim, size)) = victim else {
             return false;
          };
 
@@ -401,19 +830,39 @@ impl Shared {
             return false;
          }
 
-         if state.remove_ready(&key).is_some() {
-            let _ = std::fs::remove_file(self.get_path(&key, ""));
-         }
+         self.drop_entry(state, &victim);
+         freed += size;
       }
 
-      state.bytes += size;
       true
    }
 
-   /// Copy one object whole into a local file, or `None` when it is gone or cannot fit.
-   async fn copy(&self, key: &str) -> Result<Option<u64>> {
-      let known = self.lock().seeded.get(key).copied().flatten();
-      let size = match known {
+   /// Remove every copy that is not pinned of the index queried longest ago, when that is
+   /// before the last query of the key's own index. Returns whether there was one.
+   fn remove_least_recent_index(&self, state: &mut State, key: &str) -> bool {
+      let get_last_query = |index: &str| self.options.heat.as_ref().and_then(|heat| heat.get_last_query(index));
+      let own = get_group(key);
+      let is_pinned = state.entries.get(key).is_some_and(|entry| entry.is_pinned);
+      let wanted = if is_pinned { Some(i64::MAX) } else { get_last_query(own) };
+      let others = state.by_index.iter().filter(|(index, group)| index.as_str() != own && group.removable > 0);
+      let victim = others.map(|(index, _)| (get_last_query(index), index.clone())).min();
+
+      let Some((_, victim)) = victim.filter(|(last_query, _)| *last_query < wanted) else {
+         return false;
+      };
+
+      for key in state.list_keys(&victim, |_, entry| !entry.is_pinned && matches!(entry.status, Status::Ready { .. })) {
+         self.drop_entry(state, &key);
+      }
+
+      state.evicted.insert(victim);
+      true
+   }
+
+   /// Copy one object whole into a local file. Returns its size and the copy's number, or
+   /// `None` when the object is gone or cannot fit.
+   async fn copy(&self, key: &str, size: Option<u64>) -> Result<Option<(u64, u64)>> {
+      let size = match size {
          Some(size) => size,
          None => match self.inner.head(key).await? {
             Some(metadata) => metadata.size,
@@ -421,13 +870,19 @@ impl Shared {
          },
       };
 
-      if !self.make_room(key, size) {
+      if !self.make_room(key, size).await {
          return Ok(None);
       }
 
-      let partial = self.get_path(key, ".part");
-      let path = self.get_path(key, "");
-      let copied = self.copy_ranges(key, size, &partial).await;
+      let copy = {
+         let mut state = self.lock();
+
+         state.copies += 1;
+         state.copies
+      };
+      let path = self.get_path(key, copy);
+      let partial = path.with_extension("part");
+      let copied = self.copy_ranges(key, size, &partial).await.and_then(|()| std::fs::rename(&partial, &path).map_err(to_error));
 
       if let Err(err) = copied {
          let _ = std::fs::remove_file(&partial);
@@ -436,11 +891,10 @@ impl Shared {
          return Err(err);
       }
 
-      std::fs::rename(&partial, &path).map_err(to_error)?;
-      Ok(Some(size))
+      Ok(Some((size, copy)))
    }
 
-   async fn copy_ranges(&self, key: &str, size: u64, partial: &std::path::Path) -> Result<()> {
+   async fn copy_ranges(&self, key: &str, size: u64, partial: &Path) -> Result<()> {
       let file = Arc::new(File::create(partial).map_err(to_error)?);
       let chunk = self.options.chunk_bytes.max(1);
       let offsets: Vec<u64> = (0..size).step_by(chunk as usize).collect();
@@ -451,8 +905,15 @@ impl Shared {
          .map(|offset| {
             let file = file.clone();
             let range = ByteRange { offset, length: chunk.min(size - offset) };
+            let units = (range.length * u64::from(UNITS_PER_STREAM)).div_ceil(chunk) as u32;
 
             async move {
+               let permit = self.network.acquire_many(units).await.map_err(QuarryError::other)?;
+
+               if self.lock().is_dropped(key) {
+                  return Err(QuarryError::Other(format!("{key} is wanted no more")));
+               }
+
                let bytes = self.inner.get(key, Some(range)).await?;
 
                if bytes.len() as u64 != range.length {
@@ -463,22 +924,31 @@ impl Shared {
                   .await
                   .map_err(|err| QuarryError::Other(format!("copy task failed: {err}")))?
                   .map_err(to_error)?;
+
+               // Until here, so that a disk slower than the network does not leave the ranges
+               // that wait for it in memory without a limit.
+               drop(permit);
                Ok(())
             }
          })
-         .buffer_unordered(self.options.streams.max(1))
+         .buffer_unordered(self.options.streams)
          .try_collect::<Vec<()>>()
          .await?;
       Ok(())
    }
-}
 
-/// Whether a key needs a copy queued: it has none, or its last copy failed a while ago.
-fn is_wanted(state: &State, key: &str) -> bool {
-   match state.entries.get(key) {
-      None => true,
-      Some(Entry::Failed { at }) => at.elapsed() >= RETRY_AFTER,
-      Some(_) => false,
+   /// A read of a whole copy, or `None` when there is none, or it cannot be read. The store
+   /// still has the object, so a fault of the local disk costs time and not the answer.
+   fn read_local(&self, key: &str, range: Option<ByteRange>) -> Option<Bytes> {
+      let (size, copy, open) = self.get_ready(key)?;
+      let read = match open {
+         Some(file) => read_copy(&file, size, range),
+         None => {
+            self.open_ready(key, copy).and_then(|file| file.map_or(Ok(None), |file| read_copy(&file, size, range).map(Some))).transpose()?
+         }
+      };
+
+      read.inspect_err(|err| eprintln!("cannot read a local copy of {key}: {err}")).ok()
    }
 }
 
@@ -497,16 +967,7 @@ fn read_copy(file: &File, size: u64, range: Option<ByteRange>) -> Result<Bytes> 
 #[async_trait]
 impl BlobStore for ReplicaStore {
    async fn get(&self, key: &str, range: Option<ByteRange>) -> Result<Bytes> {
-      let local = match self.shared.get_ready(key) {
-         Some((size, Some(file))) => Some(read_copy(&file, size, range)?),
-         Some((size, None)) => match self.shared.open_ready(key)? {
-            Some(file) => Some(read_copy(&file, size, range)?),
-            None => None,
-         },
-         None => None,
-      };
-
-      if let Some(bytes) = local {
+      if let Some(bytes) = self.shared.read_local(key, range) {
          record_local_read(bytes.len() as u64);
          return Ok(bytes);
       }
@@ -536,6 +997,10 @@ impl BlobStore for ReplicaStore {
 mod tests {
    use super::*;
    use crate::storage::fs_blob_store::FsBlobStore;
+   use crate::testing::counting_blob_store::CountingBlobStore;
+   use crate::testing::fixed_clock::FixedClock;
+   use crate::testing::memory_blob_store::MemoryBlobStore;
+   use std::sync::atomic::{AtomicUsize, Ordering};
 
    fn make_root() -> PathBuf {
       let mut random = [0u8; 8];
@@ -553,6 +1018,7 @@ mod tests {
          suffixes: vec!["binary.bin".to_string(), "i8.bin".to_string()],
          heat: None,
          min_queries: 0.0,
+         eviction: Eviction::default(),
          max_open_copies: DEFAULT_MAX_OPEN_COPIES,
       }
    }
@@ -628,7 +1094,8 @@ mod tests {
       }
 
       let state = store.shared.lock();
-      let is_open = |key: &String| matches!(state.entries.get(key), Some(Entry::Ready { file: Some(_), .. }));
+      let is_open =
+         |key: &String| matches!(state.entries.get(key.as_str()), Some(Entry { status: Status::Ready { file: Some(_), .. }, .. }));
 
       // Past 20 open copies, two close at a time: at the 21st, 23rd, and 25th.
       assert_eq!(state.open.len(), 19);
@@ -700,6 +1167,318 @@ mod tests {
       std::fs::remove_dir_all(&root).unwrap();
    }
 
+   const BODY_BYTES: u64 = 50;
+
+   /// A replica with room for `copies` bodies over a store that holds `keys`, which removes
+   /// the copies of the index queried longest ago, and the clock of its query times.
+   async fn make_shared(
+      root: &Path,
+      keys: &[&str],
+      copies: u64,
+   ) -> (ReplicaStore, Arc<CountingBlobStore>, Arc<IndexHeat>, Arc<FixedClock>) {
+      let files = FsBlobStore::with_sync(root.join("store"), false);
+      let body = Bytes::from(vec![7u8; BODY_BYTES as usize]);
+
+      for key in keys {
+         files.put_if_absent(key, body.clone(), &crate::formats::crc64nvme::crc64nvme_base64(&body)).await.unwrap();
+      }
+
+      let inner = Arc::new(CountingBlobStore::new(Arc::new(files)));
+      let clock = Arc::new(FixedClock::new(0));
+      let heat = Arc::new(IndexHeat::with_clock(10, 1000.0, clock.clone()));
+      let options = ReplicaOptions {
+         heat: Some(heat.clone()),
+         chunk_bytes: BODY_BYTES,
+         // One read at a time, so that the order of the reads is the order of the copies.
+         streams: 1,
+         suffixes: Vec::new(),
+         eviction: Eviction::LeastRecentlyQueried,
+         ..make_options(root.join("replica"), copies * BODY_BYTES)
+      };
+
+      (ReplicaStore::new(inner.clone(), options).unwrap(), inner, heat, clock)
+   }
+
+   /// Let the next request for a copy that failed just now queue it again.
+   fn forget_failures(store: &ReplicaStore) {
+      let mut state = store.shared.lock();
+      let failed: Vec<Key> =
+         state.entries.iter().filter(|(_, entry)| matches!(entry.status, Status::Failed { .. })).map(|(key, _)| key.clone()).collect();
+
+      for key in failed {
+         assert!(state.remove(&key).is_none());
+      }
+   }
+
+   fn to_objects(keys: &[&str]) -> Vec<(String, Option<u64>)> {
+      keys.iter().map(|key| (key.to_string(), Some(BODY_BYTES))).collect()
+   }
+
+   async fn wait_until_stopped(store: &ReplicaStore) {
+      for _ in 0..200 {
+         if !store.is_copying() {
+            return;
+         }
+         tokio::time::sleep(Duration::from_millis(5)).await;
+      }
+      panic!("the copier never stopped");
+   }
+
+   #[tokio::test]
+   async fn makes_room_by_removing_the_index_queried_longest_ago() {
+      let root = make_root();
+      let (a, b, c) = (["indexes/a/s/1", "indexes/a/s/2"], ["indexes/b/s/1", "indexes/b/s/2"], ["indexes/c/s/1"]);
+      let keys: Vec<&str> = a.iter().chain(&b).chain(&c).copied().collect();
+      let (store, _, heat, clock) = make_shared(&root, &keys, 4).await;
+
+      // Index a has the most queries, but b has the newest.
+      for (index, at) in [("a", 1), ("a", 2), ("a", 3), ("b", 4)] {
+         clock.set(at);
+         heat.record(index);
+      }
+      store.copy_index(&to_objects(&a), CopyReason::Queried, false);
+      store.copy_index(&to_objects(&b), CopyReason::Queried, false);
+      wait_until_stopped(&store).await;
+      assert!(store.has_all(a.into_iter().chain(b)) && !store.has_all(a.into_iter().chain(c)));
+
+      // Never queried, so it displaces nothing.
+      store.copy_index(&to_objects(&c), CopyReason::Queried, false);
+      wait_until_stopped(&store).await;
+      assert_eq!(store.count_missing(c), 1);
+      assert!(store.take_evicted().is_empty());
+
+      // Queried last, it displaces the whole of a. Its copy failed just now, so a new one is
+      // asked for under a key that has not failed.
+      clock.set(5);
+      heat.record("c");
+      forget_failures(&store);
+      store.copy_index(&to_objects(&c), CopyReason::Queried, false);
+      wait_until_stopped(&store).await;
+      assert_eq!((store.count_missing(a), store.count_missing(b), store.count_missing(c)), (2, 0, 0));
+      assert_eq!(store.take_evicted(), ["a"]);
+      assert!(store.take_evicted().is_empty());
+      assert_eq!(store.get_stats().ready_bytes, 3 * BODY_BYTES);
+      assert_eq!(std::fs::read_dir(root.join("replica").join(SUBFOLDER)).unwrap().count(), 3);
+      std::fs::remove_dir_all(&root).unwrap();
+   }
+
+   #[tokio::test]
+   async fn never_removes_a_pinned_index_to_make_room() {
+      let root = make_root();
+      let (a, b) = (["indexes/a/s/1"], ["indexes/b/s/1"]);
+      let (store, _, heat, clock) = make_shared(&root, &[a[0], b[0]], 1).await;
+
+      store.copy_index(&to_objects(&a), CopyReason::Chosen, true);
+      wait_until_stopped(&store).await;
+      clock.set(9);
+      heat.record("b");
+      store.copy_index(&to_objects(&b), CopyReason::Queried, false);
+      wait_until_stopped(&store).await;
+      assert_eq!((store.count_missing(a), store.count_missing(b)), (0, 1));
+
+      // Without its pin, the index is an ordinary one.
+      store.copy_index(&to_objects(&a), CopyReason::Chosen, false);
+      forget_failures(&store);
+      store.copy_index(&to_objects(&b), CopyReason::Queried, false);
+      wait_until_stopped(&store).await;
+      assert_eq!((store.count_missing(a), store.count_missing(b)), (1, 0));
+      std::fs::remove_dir_all(&root).unwrap();
+   }
+
+   #[tokio::test]
+   async fn copies_a_new_epoch_before_chosen_and_queried_indexes() {
+      let root = make_root();
+      let keys = ["indexes/queried/s/1", "indexes/chosen/s/1", "indexes/local/s/2"];
+      let (store, inner, _, _) = make_shared(&root, &keys, 10).await;
+
+      store.copy_index(&to_objects(&keys[..1]), CopyReason::Queried, false);
+      store.copy_index(&to_objects(&keys[1..2]), CopyReason::Chosen, true);
+      store.copy_index(&to_objects(&keys[2..]), CopyReason::NewEpoch, false);
+      wait_until_stopped(&store).await;
+
+      let copied: Vec<String> = inner.calls().into_iter().map(|call| call.key).collect();
+
+      assert_eq!(copied, [keys[2], keys[1], keys[0]], "one read each, with no size request");
+      std::fs::remove_dir_all(&root).unwrap();
+   }
+
+   /// A store whose reads take a while, and that remembers how many ran at once.
+   struct SlowStore {
+      inner: MemoryBlobStore,
+      running: AtomicUsize,
+      peak: AtomicUsize,
+   }
+
+   #[async_trait]
+   impl BlobStore for SlowStore {
+      async fn get(&self, key: &str, range: Option<ByteRange>) -> Result<Bytes> {
+         self.peak.fetch_max(self.running.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
+         tokio::time::sleep(Duration::from_millis(5)).await;
+         self.running.fetch_sub(1, Ordering::SeqCst);
+         self.inner.get(key, range).await
+      }
+
+      async fn head(&self, key: &str) -> Result<Option<BlobMetadata>> {
+         self.inner.head(key).await
+      }
+
+      async fn list(&self, prefix: &str, options: ListOptions) -> Result<ListResult> {
+         self.inner.list(prefix, options).await
+      }
+   }
+
+   #[tokio::test]
+   async fn copies_objects_and_their_ranges_together_within_the_limit_of_reads() {
+      let root = make_root();
+      let inner = MemoryBlobStore::new();
+      let body = Bytes::from(vec![7u8; 30]);
+      let keys: Vec<String> = (0..40).map(|i| format!("indexes/a/s/{i}")).collect();
+
+      for key in &keys {
+         inner.put_if_absent(key, body.clone(), &crate::formats::crc64nvme::crc64nvme_base64(&body)).await.unwrap();
+      }
+
+      // Each object is three ranges, so objects and their ranges share the limit.
+      let slow = Arc::new(SlowStore { inner, running: AtomicUsize::new(0), peak: AtomicUsize::new(0) });
+      let options = ReplicaOptions { streams: 8, chunk_bytes: 10, ..make_options(root.join("replica"), 30 * 35) };
+      let store = ReplicaStore::new(slow.clone(), options).unwrap();
+      let objects: Vec<(String, Option<u64>)> = keys.iter().map(|key| (key.clone(), Some(30))).collect();
+
+      store.copy_index(&objects, CopyReason::Chosen, true);
+      wait_until_stopped(&store).await;
+
+      assert_eq!(slow.peak.load(Ordering::SeqCst), 8);
+      assert_eq!(store.get_stats().ready_objects, 35, "as many as fit");
+      assert_eq!(store.get_stats().ready_bytes, 30 * 35);
+
+      // Work that arrives while copies run is taken at once, and work after a stop too.
+      store.retain_index("a", &HashSet::new());
+      forget_failures(&store);
+      store.copy_index(&objects[..2], CopyReason::Chosen, true);
+      tokio::time::sleep(Duration::from_millis(2)).await;
+      store.copy_index(&objects[2..4], CopyReason::NewEpoch, true);
+      wait_until_stopped(&store).await;
+      assert_eq!((store.get_stats().ready_objects, store.get_stats().ready_bytes), (4, 120));
+      assert_eq!(store.get(&keys[3], None).await.unwrap(), body);
+      std::fs::remove_dir_all(&root).unwrap();
+   }
+
+   #[test]
+   fn ranges_that_wait_for_the_disk_count_against_the_limit() {
+      // One thread for blocking work, which the test keeps busy, so that no write ends.
+      let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).max_blocking_threads(1).enable_all().build().unwrap();
+
+      runtime.block_on(async {
+         let root = make_root();
+         let keys: Vec<String> = (0..30).map(|i| format!("indexes/a/s/{i}")).collect();
+         let names: Vec<&str> = keys.iter().map(String::as_str).collect();
+         let memory = MemoryBlobStore::new();
+         let body = Bytes::from(vec![7u8; 40]);
+
+         for key in &keys {
+            memory.put_if_absent(key, body.clone(), &crate::formats::crc64nvme::crc64nvme_base64(&body)).await.unwrap();
+         }
+
+         let inner = Arc::new(CountingBlobStore::new(Arc::new(memory)));
+         let options = ReplicaOptions { streams: 2, chunk_bytes: 10, ..make_options(root.join("replica"), 10_000) };
+         let store = ReplicaStore::new(inner.clone(), options).unwrap();
+         let (release, blocked) = std::sync::mpsc::channel::<()>();
+
+         tokio::task::spawn_blocking(move || blocked.recv());
+         store.copy_index(&names.iter().map(|key| (key.to_string(), Some(40))).collect::<Vec<_>>(), CopyReason::Chosen, true);
+         tokio::time::sleep(Duration::from_millis(200)).await;
+         assert_eq!(inner.calls().len(), 2, "as many ranges in memory as there are streams");
+
+         release.send(()).unwrap();
+         wait_until_stopped(&store).await;
+         assert!(store.has_all(names));
+         std::fs::remove_dir_all(&root).unwrap();
+      });
+   }
+
+   #[tokio::test]
+   async fn a_copy_that_runs_when_its_index_is_dropped_leaves_nothing() {
+      let root = make_root();
+      let keys = ["indexes/a/s/1"];
+
+      for is_wanted_again in [false, true] {
+         let files = MemoryBlobStore::new();
+         let body = Bytes::from(vec![7u8; BODY_BYTES as usize]);
+
+         files.put_if_absent(keys[0], body.clone(), &crate::formats::crc64nvme::crc64nvme_base64(&body)).await.unwrap();
+
+         let slow = Arc::new(SlowStore { inner: files, running: AtomicUsize::new(0), peak: AtomicUsize::new(0) });
+         let options = ReplicaOptions { chunk_bytes: BODY_BYTES, ..make_options(root.join("replica"), 4 * BODY_BYTES) };
+         let store = ReplicaStore::new(slow.clone(), options).unwrap();
+
+         store.copy_index(&to_objects(&keys), CopyReason::Chosen, true);
+
+         while slow.running.load(Ordering::SeqCst) == 0 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+         }
+         store.retain_index("a", &HashSet::new());
+
+         if is_wanted_again {
+            store.copy_index(&to_objects(&keys), CopyReason::Chosen, true);
+         }
+         wait_until_stopped(&store).await;
+
+         let copies = usize::from(is_wanted_again);
+
+         assert_eq!(store.get_stats().ready_objects, copies);
+         assert_eq!(store.shared.lock().bytes, copies as u64 * BODY_BYTES);
+         assert_eq!(std::fs::read_dir(&store.shared.options.directory).unwrap().count(), copies);
+      }
+      std::fs::remove_dir_all(&root).unwrap();
+   }
+
+   #[tokio::test]
+   async fn the_room_of_an_index_leaves_out_what_others_have_pinned() {
+      let root = make_root();
+      let keys = ["indexes/a/s/1", "indexes/b/s/1"];
+      let (store, _, _, _) = make_shared(&root, &keys, 4).await;
+
+      store.copy_index(&to_objects(&keys[..1]), CopyReason::Chosen, true);
+      store.copy_index(&to_objects(&keys[1..]), CopyReason::Queried, false);
+      assert_eq!(store.get_room("b"), 3 * BODY_BYTES, "a copy that waits has its room");
+      wait_until_stopped(&store).await;
+      assert_eq!(["a", "b", "c"].map(|index| store.get_room(index) / BODY_BYTES), [4, 3, 3]);
+
+      store.copy_index(&to_objects(&keys[..1]), CopyReason::Chosen, false);
+      assert_eq!(store.get_room("b"), 4 * BODY_BYTES);
+      store.copy_index(&to_objects(&keys[..1]), CopyReason::Chosen, true);
+      store.retain_index("a", &HashSet::new());
+      assert_eq!(store.get_room("b"), 4 * BODY_BYTES);
+      std::fs::remove_dir_all(&root).unwrap();
+   }
+
+   #[tokio::test]
+   async fn retaining_an_index_drops_its_other_copies_and_frees_their_disk() {
+      let root = make_root();
+      let keys = ["indexes/a/old/1", "indexes/a/both/1", "indexes/a/new/1", "indexes/ab/s/1"];
+      let (store, _, _, _) = make_shared(&root, &keys, 3).await;
+
+      store.copy_index(&to_objects(&keys[..2]), CopyReason::Chosen, true);
+      store.copy_index(&to_objects(&keys[3..]), CopyReason::Chosen, true);
+      wait_until_stopped(&store).await;
+
+      // The new copy fits only when the old one's file is gone.
+      store.retain_index("a", &HashSet::from([keys[1], keys[2]]));
+      store.copy_index(&to_objects(&keys[1..3]), CopyReason::NewEpoch, true);
+      wait_until_stopped(&store).await;
+      assert_eq!(keys.map(|key| store.count_missing([key])), [1, 0, 0, 0]);
+      assert_eq!(store.get_stats().ready_bytes, 3 * BODY_BYTES);
+
+      // Queued copies are forgotten too, and the whole index can go.
+      store.copy_index(&to_objects(&keys[..1]), CopyReason::Chosen, true);
+      store.retain_index("a", &HashSet::new());
+      wait_until_stopped(&store).await;
+      assert_eq!(keys.map(|key| store.count_missing([key])), [1, 1, 1, 0]);
+      assert_eq!(store.get_stats().ready_bytes, BODY_BYTES);
+      assert!(store.take_evicted().is_empty(), "the host removed them, not the need for room");
+      std::fs::remove_dir_all(&root).unwrap();
+   }
+
    #[tokio::test]
    async fn copies_seeded_objects_first_and_keeps_pinned_copies() {
       let root = make_root();
@@ -745,7 +1524,7 @@ mod tests {
 
       store.seed([(old.clone(), Some(50)), (other.clone(), Some(50))]);
       wait_until_idle(&store).await;
-      store.reseed(&["indexes/warm/".to_string()], [(new.clone(), Some(50))]);
+      store.reseed(&["warm".to_string()], [(new.clone(), Some(50))]);
       wait_until_idle(&store).await;
 
       assert!(store.shared.get_ready(&old).is_none());

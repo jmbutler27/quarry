@@ -80,14 +80,13 @@ impl Opened {
       let Some(replica) = self.replica.clone() else {
          return 0;
       };
-      let prefixes: Vec<String> = indexes.iter().map(|index| format!("indexes/{index}/")).collect();
 
       // An index that is warm no more may be gone, so it is not listed.
       if objects == WarmObjects::None {
          indexes.iter().for_each(|index| {
             self.lock_warmed().remove(index);
          });
-         replica.reseed(&prefixes, []);
+         replica.reseed(indexes, []);
          return 0;
       }
 
@@ -110,7 +109,7 @@ impl Opened {
          }
       }
 
-      replica.reseed(&prefixes, listed);
+      replica.reseed(indexes, listed);
       count
    }
 

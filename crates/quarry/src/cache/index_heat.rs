@@ -98,6 +98,12 @@ impl IndexHeat {
       self.lock().counts.get(index).map_or(0.0, |count| self.decay(*count, now))
    }
 
+   /// When the index was last queried, in milliseconds since the Unix epoch, or `None` when
+   /// it never was.
+   pub fn get_last_query(&self, index: &str) -> Option<i64> {
+      self.lock().counts.get(index).map(|count| count.at)
+   }
+
    pub fn is_hot(&self, index: &str) -> bool {
       self.lock().hot.contains(index)
    }
