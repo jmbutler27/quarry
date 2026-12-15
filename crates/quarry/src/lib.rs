@@ -17,6 +17,7 @@ pub mod mirror;
 pub mod producer;
 pub mod query;
 pub mod schema;
+pub mod servers;
 pub mod storage;
 pub mod synonyms;
 pub mod testing;

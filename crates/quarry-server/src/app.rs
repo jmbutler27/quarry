@@ -1,10 +1,12 @@
 //! What one server process holds, and the work it does in the background.
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use quarry::clock::{Clock, SystemClock};
 use quarry::engine::{Engine, EngineOptions};
+use quarry::errors::QuarryError;
+use quarry::servers::warm_list::{find_newest_version, get_warm_list, WarmList};
 use quarry::storage::blob_store::{BlobStore, ListOptions};
 use quarry::storage::disk_cache::DiskCache;
 use quarry::storage::replica_store::ReplicaStore;
@@ -13,7 +15,7 @@ use tokio::time::Instant;
 
 use crate::admission::Admission;
 use crate::config::Config;
-use crate::keeper::Keeper;
+use crate::keeper::{Keeper, Wanted};
 use crate::process::{find_page_cache_room, read_process_stats};
 use crate::records::{Gauge, Metrics};
 use crate::stores::Stores;
@@ -38,6 +40,27 @@ where
    });
 }
 
+/// The version of the warm list that the server follows.
+#[derive(Debug, Clone, Default)]
+struct FollowedList {
+   /// `None` while the server holds `WARM_INDEXES` in place of a list.
+   version: Option<String>,
+   wanted: Vec<Wanted>,
+
+   /// Why the newest version could not be read.
+   error: Option<String>,
+}
+
+fn list_warm_indexes(config: &Config) -> Vec<Wanted> {
+   config.warm_indexes.iter().map(|index| Wanted { index: index.clone(), objects: config.warm_objects }).collect()
+}
+
+fn list_wanted(list: &WarmList, config: &Config) -> Vec<Wanted> {
+   let indexes = list.indexes.iter();
+
+   indexes.map(|one| Wanted { index: one.index.clone(), objects: one.objects.unwrap_or(config.warm_objects) }).collect()
+}
+
 pub struct App {
    pub config: Config,
    pub engine: Arc<Engine>,
@@ -45,6 +68,8 @@ pub struct App {
    pub admission: Admission,
    pub metrics: Metrics,
    durable: Arc<dyn BlobStore>,
+   warm_list: Mutex<FollowedList>,
+   updating_list: tokio::sync::Mutex<()>,
    replica: Arc<ReplicaStore>,
    disk_cache: Arc<DiskCache>,
    started_at: Instant,
@@ -65,13 +90,12 @@ impl App {
          max_switch_delay_millis: config.max_switch_delay.as_millis() as i64,
          ..EngineOptions::new(stores.durable.clone(), stores.replica.clone())
       }));
-      let keeper = Arc::new(Keeper::new(
-         engine.clone(),
-         stores.replica.clone(),
-         config.warm_objects,
-         config.replica_min_queries,
-         config.warm_indexes.clone(),
-      ));
+      let keeper = Arc::new(Keeper::new(engine.clone(), stores.replica.clone(), config.warm_objects, config.replica_min_queries));
+
+      // With a warm list, the server must read that first.
+      if config.warm_list.is_none() {
+         keeper.start_with(list_warm_indexes(&config));
+      }
 
       Arc::new(App {
          admission: Admission::new(config.max_in_flight, config.max_queued, config.max_queue),
@@ -80,6 +104,8 @@ impl App {
          keeper,
          metrics: Metrics::default(),
          durable: stores.durable,
+         warm_list: Mutex::default(),
+         updating_list: tokio::sync::Mutex::default(),
          replica: stores.replica,
          disk_cache: stores.disk_cache,
          started_at: Instant::now(),
@@ -98,6 +124,11 @@ impl App {
       keep_running("the keeper", move || keeper.clone().run());
       keep_running("the first read of the store", move || store.clone().read_store_once());
       keep_running("the first read of the copies", move || copies.clone().preload_start_list());
+      if self.config.warm_list.is_some() {
+         let list = self.clone();
+
+         keep_running("the warm list", move || list.clone().follow_warm_list());
+      }
       keep_running("the metrics", move || metrics.clone().write_metrics());
    }
 
@@ -129,12 +160,82 @@ impl App {
          // own, and the last tenth is for what nothing else here counts.
          let room = room.saturating_sub(self.config.cache_bytes * 135 / 100) * 9 / 10;
          let started = Instant::now();
-         let bytes = self.replica.preload(&self.config.warm_indexes, room).await;
+         let bytes = self.replica.preload(&self.keeper.get_start_list().unwrap_or_default(), room).await;
 
          eprintln!("read {} MB of local copies into memory in {:.1} s", bytes / 1_000_000, started.elapsed().as_secs_f64());
       }
 
       self.has_preloaded.store(true, Ordering::SeqCst);
+   }
+
+   fn lock_warm_list(&self) -> MutexGuard<'_, FollowedList> {
+      self.warm_list.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+   }
+
+   /// Hold what the warm list names, and look for a new version from time to time. With no
+   /// list, or one that is not valid, the server starts with `WARM_INDEXES`. Later, it keeps
+   /// what it holds when it cannot read the list.
+   async fn follow_warm_list(self: Arc<Self>) {
+      let list = self.config.warm_list.as_deref().unwrap_or_default();
+
+      while self.keeper.get_start_list().is_none() {
+         let found = get_warm_list(self.durable.as_ref(), list).await;
+         let (version, wanted) = match &found {
+            Ok(Some(found)) => (Some(found.version.clone()), list_wanted(found, &self.config)),
+            Ok(None) | Err(QuarryError::CorruptData(_)) => (None, list_warm_indexes(&self.config)),
+            Err(err) => {
+               eprintln!("cannot read the warm list: {err}");
+               tokio::time::sleep(STORE_RETRY).await;
+               continue;
+            }
+         };
+
+         self.note_warm_list(version, &wanted, found.err());
+         self.keeper.start_with(wanted);
+      }
+
+      loop {
+         tokio::time::sleep(self.config.warm_list_interval).await;
+         self.update_warm_list().await;
+      }
+   }
+
+   fn note_warm_list(&self, version: Option<String>, wanted: &[Wanted], error: Option<QuarryError>) {
+      if let Some(error) = &error {
+         eprintln!("cannot read the warm list: {error}");
+      }
+
+      *self.lock_warm_list() = FollowedList { version, wanted: wanted.to_vec(), error: error.map(|error| error.to_string()) };
+   }
+
+   /// Take a new version of the warm list, when there is one that can be read. A fault here
+   /// never makes the server less ready: a load balancer would take every server out of
+   /// service for one bad list.
+   pub async fn update_warm_list(&self) {
+      // One at a time: two that overlap would each see an index leave the list that the other
+      // holds for it.
+      let _updating = self.updating_list.lock().await;
+      let list = self.config.warm_list.as_deref().unwrap_or_default();
+      let before = self.lock_warm_list().clone();
+      let found = match find_newest_version(self.durable.as_ref(), list).await {
+         Ok(newest) if newest.is_none() || newest == before.version => Ok(None),
+         Ok(_) => get_warm_list(self.durable.as_ref(), list).await,
+         Err(err) => Err(err),
+      };
+
+      match found {
+         Ok(Some(found)) => {
+            let wanted = list_wanted(&found, &self.config);
+
+            self.note_warm_list(Some(found.version), &wanted, None);
+            self.keeper.follow(&wanted, &before.wanted).await;
+         }
+         Ok(None) => {
+            self.lock_warm_list().error = None;
+            self.keeper.follow(&before.wanted, &before.wanted).await;
+         }
+         Err(err) => self.note_warm_list(before.version, &before.wanted, Some(err)),
+      }
    }
 
    async fn write_metrics(self: Arc<Self>) {

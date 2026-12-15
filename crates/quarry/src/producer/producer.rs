@@ -36,6 +36,7 @@ use crate::producer::format::{
    Operation, PartEntry, TransactionIds, FORMAT_VERSION, MAX_PARTS, MAX_PART_BYTES, MAX_VERSION, PLAIN_FORMAT_VERSION,
 };
 use crate::schema::index_schema::{get_schema_hash, parse_index_schema, IndexSchema};
+use crate::servers::warm_list::{get_warm_list, put_warm_list, WarmIndex, WarmList};
 use crate::storage::blob_store::{BlobStore, ListOptions, PutResult};
 use crate::storage::create_with_confirmation::create_with_confirmation;
 use crate::storage::keys::assert_valid_index_id;
@@ -583,6 +584,17 @@ impl Producer {
 
       create_with_confirmation(self.store.as_ref(), &format!("{}{state_key}", get_index_prefix(index_id)), state).await?;
       write_log_entry(self.store.as_ref(), index_id, manifest.epoch, Bytes::from(serialize_manifest(&manifest)?)).await
+   }
+
+   /// Tell the search servers that follow a list which indexes to hold, most wanted first.
+   /// Returns the name of the list's new version (docs/server.md#the-warm-list).
+   pub async fn put_warm_list(&self, list: &str, indexes: &[WarmIndex]) -> Result<String> {
+      put_warm_list(self.store.as_ref(), self.clock.as_ref(), self.random.as_ref(), list, indexes).await
+   }
+
+   /// The newest version of a list, or `None` when there is none.
+   pub async fn get_warm_list(&self, list: &str) -> Result<Option<WarmList>> {
+      get_warm_list(self.store.as_ref(), list).await
    }
 
    /// Report what became of a committed transaction. It reads the live manifest and its

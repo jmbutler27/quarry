@@ -39,6 +39,9 @@ const GIVE_UP: Duration = Duration::from_secs(600);
 
 const REFRESHES_IN_FLIGHT: usize = 16;
 
+/// How often the keeper looks whether it is told what to start with.
+const START_POLL: Duration = Duration::from_millis(100);
+
 /// How long the copies of the start list wait for the objects of one of its indexes.
 const MAX_START_WAIT: Duration = Duration::from_secs(30);
 
@@ -170,6 +173,13 @@ pub struct WarmFailure {
    pub error: QuarryError,
 }
 
+/// An index that the host wants held, with which of its objects.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Wanted {
+   pub index: String,
+   pub objects: WarmObjects,
+}
+
 pub struct Keeper {
    engine: Arc<Engine>,
    replica: Arc<ReplicaStore>,
@@ -178,29 +188,63 @@ pub struct Keeper {
 
    /// Searches of each index that is not kept, since it was last kept.
    searches: IndexHeat,
-   start_list: Vec<String>,
+
+   /// The indexes to hold from the start, or `None` until they are known.
+   start_list: Mutex<Option<Vec<Wanted>>>,
    state: Mutex<State>,
    wake: Notify,
 }
 
 impl Keeper {
-   /// `start_list` is the indexes to keep from the start, most wanted first. They are pinned.
-   pub fn new(engine: Arc<Engine>, replica: Arc<ReplicaStore>, objects: WarmObjects, min_queries: f64, start_list: Vec<String>) -> Keeper {
-      let keeper = Keeper {
+   /// The keeper copies nothing until it is told what to start with.
+   pub fn new(engine: Arc<Engine>, replica: Arc<ReplicaStore>, objects: WarmObjects, min_queries: f64) -> Keeper {
+      Keeper {
          engine,
          replica,
          objects,
          min_queries,
          searches: IndexHeat::new(0),
-         start_list: start_list.clone(),
+         start_list: Mutex::new(None),
          state: Mutex::new(State::default()),
          wake: Notify::new(),
-      };
-
-      for index in start_list {
-         keeper.choose(&index, objects, true);
       }
-      keeper
+   }
+
+   /// Hold these indexes from the start, most wanted first. They are pinned.
+   pub fn start_with(&self, wanted: Vec<Wanted>) {
+      for Wanted { index, objects } in &wanted {
+         self.choose(index, *objects, true);
+      }
+
+      *self.start_list.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(wanted);
+   }
+
+   /// The names of the indexes to hold from the start, or `None` until they are known.
+   pub fn get_start_list(&self) -> Option<Vec<String>> {
+      let start_list = self.start_list.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+
+      start_list.as_ref().map(|wanted| wanted.iter().map(|wanted| wanted.index.clone()).collect())
+   }
+
+   /// Hold these indexes in place of `previous`, most wanted first. What is wanted no more
+   /// keeps its copies until another index needs the room.
+   pub async fn follow(&self, wanted: &[Wanted], previous: &[Wanted]) {
+      for Wanted { index, .. } in previous.iter().filter(|before| !wanted.iter().any(|now| now.index == before.index)) {
+         self.unpin(index);
+      }
+
+      // Also those that could not be held before, such as one that did not exist yet.
+      let is_kept =
+         |wanted: &Wanted| self.lock().kept.get(&wanted.index).is_some_and(|kept| kept.is_pinned && kept.objects == wanted.objects);
+      let missing: Vec<&Wanted> = wanted.iter().filter(|wanted| !is_kept(wanted)).collect();
+
+      for objects in [WarmObjects::All, WarmObjects::Vectors] {
+         let indexes: Vec<String> = missing.iter().filter(|wanted| wanted.objects == objects).map(|wanted| wanted.index.clone()).collect();
+
+         for failure in self.warm(&indexes, Some(objects), true).await.1 {
+            eprintln!("cannot hold {} of the warm list: {}", failure.index, failure.error);
+         }
+      }
    }
 
    fn lock(&self) -> MutexGuard<'_, State> {
@@ -299,6 +343,24 @@ impl Keeper {
       }
 
       (queued, failures)
+   }
+
+   /// Let other indexes take the room of one. It reads no storage, so a fault there leaves no
+   /// pin behind.
+   fn unpin(&self, index: &str) {
+      let mut state = self.lock();
+      let is_local = state.kept.get(index).is_some_and(|kept| kept.local.is_some());
+
+      if !is_local {
+         drop(state);
+         self.release(index);
+         return;
+      }
+
+      if let Some(kept) = state.kept.get_mut(index) {
+         kept.is_pinned = false;
+         self.replica.unpin_index(index);
+      }
    }
 
    /// Keep an index no more, and remove its copies.
@@ -417,7 +479,7 @@ impl Keeper {
    /// those that the page cache still holds when the server becomes ready. When not all of
    /// them fit on the disk, the most wanted have the room.
    async fn copy_start_list(&self) {
-      let found: Vec<(String, Result<Option<Target>>)> = stream::iter(self.start_list.clone())
+      let found: Vec<(String, Result<Option<Target>>)> = stream::iter(self.get_start_list().unwrap_or_default())
          .map(|index| async move {
             let found = tokio::time::timeout(MAX_START_WAIT, self.find_target(&index, false)).await;
 
@@ -564,6 +626,9 @@ impl Keeper {
    /// refreshes, and not the copies that are done.
    pub async fn run(self: Arc<Self>) {
       let refreshes = async {
+         while self.get_start_list().is_none() {
+            tokio::time::sleep(START_POLL).await;
+         }
          self.copy_start_list().await;
 
          loop {
@@ -586,9 +651,12 @@ impl Keeper {
    /// Whether each index of the start list is local, or cannot be: it does not exist, cannot be
    /// read, or is too large.
    pub fn is_start_list_done(&self) -> bool {
+      let Some(start_list) = self.get_start_list() else {
+         return false;
+      };
       let state = self.lock();
 
-      self.start_list.iter().all(|index| {
+      start_list.iter().all(|index| {
          let is_hopeless = |kept: &Kept| matches!(kept.error, Some(RefreshError::NotFound | RefreshError::Unusable));
 
          state.kept.get(index).is_none_or(|kept| kept.local.is_some() || kept.is_too_large || is_hopeless(kept))

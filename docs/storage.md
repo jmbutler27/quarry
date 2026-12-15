@@ -124,6 +124,8 @@ indexes/{indexId}/
       aud/groups.bin                         audience records and document bitmaps (BSPG)
       *aud/strings.json                      permission string table
       words.bin                              word list, when the schema lists words (BSWL)
+servers/
+   warm/{list}/{ksuid}.json                  versions of a warm list, which tells servers what to hold
 ```
 
 The four-letter codes are the file magic numbers of the binary formats

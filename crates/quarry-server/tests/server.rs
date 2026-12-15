@@ -14,7 +14,9 @@ use quarry::engine::{Engine, EngineOptions};
 use quarry::errors::QuarryError;
 use quarry::producer::producer::Producer;
 use quarry::schema::index_schema::parse_index_schema;
+use quarry::servers::warm_list::WarmIndex;
 use quarry::storage::blob_store::{BlobMetadata, BlobStore, ByteRange, ListOptions, ListResult};
+use quarry::storage::create_with_confirmation::create_with_confirmation;
 use quarry::testing::counting_blob_store::{CountingBlobStore, StoreOperation};
 use quarry::testing::latency_blob_store::LatencyBlobStore;
 use quarry::testing::memory_blob_store::MemoryBlobStore;
@@ -521,6 +523,54 @@ async fn a_start_list_larger_than_the_disk_keeps_its_most_wanted_indexes() {
       let stats = harness.get_index(index).await;
 
       assert_eq!((stats["localEpoch"] == 1, &stats["isTooLarge"]), (is_local, &json!(!is_local)), "{stats}");
+   }
+}
+
+fn name_warm(indexes: &[&str]) -> Vec<WarmIndex> {
+   indexes.iter().map(|index| WarmIndex { index: index.to_string(), objects: None }).collect()
+}
+
+#[tokio::test]
+async fn holds_what_the_warm_list_names_and_follows_its_changes() {
+   let harness = Harness::new(&["a", "b", "c"], &[("WARM_LIST", "main"), ("WARM_INDEXES", "c")]).await;
+   let producer = Producer::new(harness.store.clone());
+
+   producer.put_warm_list("main", &name_warm(&["a", "later"])).await.unwrap();
+   harness.start_and_wait_until_ready().await;
+   assert_eq!(harness.get_index("a").await["localEpoch"], 1);
+   assert_eq!(harness.get_index("c").await, Value::Null, "the list is in place of WARM_INDEXES");
+
+   // `later` did not exist when the server started.
+   commit(&harness.store, "later", 1).await;
+   harness.app.update_warm_list().await;
+   harness.wait_for_local("later", 1).await;
+
+   producer.put_warm_list("main", &name_warm(&["b", "later"])).await.unwrap();
+   harness.app.update_warm_list().await;
+   harness.wait_for_local("b", 1).await;
+
+   // An index that left the list stays until something needs its room.
+   assert_eq!((&harness.get_index("b").await["isPinned"], &harness.get_index("a").await["isPinned"]), (&json!(true), &json!(false)));
+   assert_eq!(harness.get_index("a").await["localEpoch"], 1);
+}
+
+#[tokio::test]
+async fn starts_with_its_own_list_when_there_is_no_warm_list_or_a_bad_one() {
+   for body in [None, Some("{")] {
+      let harness = Harness::new(&["a", "b"], &[("WARM_LIST", "main"), ("WARM_INDEXES", "a")]).await;
+
+      if let Some(body) = body {
+         let key = format!("servers/warm/main/{}.json", "2".repeat(27));
+
+         create_with_confirmation(harness.store.as_ref(), &key, Bytes::from(body)).await.unwrap();
+      }
+      harness.start_and_wait_until_ready().await;
+      assert_eq!(harness.get_index("a").await["localEpoch"], 1, "{body:?}");
+
+      // Then a good one comes.
+      Producer::new(harness.store.clone()).put_warm_list("main", &name_warm(&["b"])).await.unwrap();
+      harness.app.update_warm_list().await;
+      harness.wait_for_local("b", 1).await;
    }
 }
 

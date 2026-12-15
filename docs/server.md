@@ -71,6 +71,8 @@ of these reasons:
 
    * **The start list.** `WARM_INDEXES` names indexes to copy when the server starts. They
      are pinned. When not all of them fit on the disk, the first ones have the room.
+   * **The warm list.** With `WARM_LIST`, the server holds the indexes of a
+     [list in the bucket](#the-warm-list), in place of `WARM_INDEXES`.
    * **A request.** `POST /v1/warm` copies more indexes, most wanted first. With `"pin":
      true`, their copies stay until a request with `"objects": "none"` releases them, or
      one without `pin` names them. `objects` can also be `all` or `vectors`, as
@@ -79,11 +81,12 @@ of these reasons:
    * **Use.** The server copies an index after `REPLICA_MIN_QUERIES` recent searches. The
      weight of a search halves every 10 minutes.
 
-When a copy does not fit, the server removes every copy of the index searched longest ago.
-It does this only for an index searched since then, and never removes a pinned index. An
-index that lost its copies must get `REPLICA_MIN_QUERIES` new searches before the server
-copies it again. Thus, when more indexes are busy than fit, the server does not copy the
-same indexes again and again.
+When a copy does not fit, the server removes every copy of the index searched longest ago,
+and then of the next one, until the copy fits. It does this only for an index searched
+since then, or for a pinned one. It never removes a pinned index, such as one of the [warm
+list](#the-warm-list), to make room for another. An index that lost its copies must get
+`REPLICA_MIN_QUERIES` new searches before the server copies it again. Thus, when more
+indexes are busy than fit, the server does not copy the same indexes again and again.
 
 An index whose newest epoch is larger than the disk that it could have is not copied at
 all. `GET /v1/stats` shows it with `isTooLarge`, and the log names it. Pinned indexes
@@ -93,10 +96,56 @@ An index that is not on local disk is answered from storage, and is slower.
 
 **New epochs.** The server
 [copies a new epoch, and then switches](query.md#copy-then-switch), for at most
-`MAX_SWITCH_DELAY_S`. The disk must have room for both epochs during the copy. The server
-looks for new epochs of each index that it keeps. It looks less often, down to every 10
-minutes, at an index that nobody searches, because each look is a storage request. The
-next search of that index looks too.
+`MAX_SWITCH_DELAY_S`. The disk must have room for both epochs during the copy, so keep
+free disk for a second copy of the largest index. Without it, two things can occur:
+
+   * **Other indexes lose their copies for nothing.** The server removes indexes one by
+     one, and does not find out first whether that is enough. So an index can lose its
+     copies although the new epoch still does not fit.
+   * **Searches of the index read storage for a time.** After `MAX_SWITCH_DELAY_S`, its
+     searches move to the new epoch, and the copies of the old one go. The server then
+     tries again to copy the rest of the new epoch.
+
+This is so for a pinned index too.
+
+The server looks for new epochs of each index that it keeps. It looks less often, down to
+every 10 minutes, at an index that nobody searches, because each look is a storage
+request. The next search of that index looks too.
+
+## The warm list
+
+A list in the bucket tells a group of servers which indexes to hold, so a change needs no
+deployment. `WARM_LIST` is the name of the list that a server follows. Groups of servers
+with different names can hold different indexes.
+
+```text
+servers/warm/{list}/{ksuid}.json
+```
+
+```json
+{ "format": 1, "indexes": [ { "index": "articles" }, { "index": "notes", "objects": "vectors" } ] }
+```
+
+Write it with `Producer::put_warm_list(list, indexes)`, or with `putWarmList` of the
+[Node.js binding](../crates/quarry-node/README.md). `indexes` is the whole list, most
+wanted first. `objects` is `all` or `vectors`, and `WARM_OBJECTS` of the server applies
+without it.
+
+   * **Each change is a new version.** Objects are never overwritten. The newest name
+     wins. The library makes a name that sorts after all others, also when the clock of
+     the writer is slow. Let one program write a list: when two write at the same time,
+     the list of one of them is lost. The library removes versions older than a day, and
+     never the newest.
+   * **The server looks every `WARM_LIST_INTERVAL_S`,** with one listing. It copies and
+     pins what is new. An index that left the list keeps its copies until another index
+     needs the room.
+   * **An index that does not exist** is skipped, and the server looks for it again each
+     time. When not all indexes fit, the first ones have the room.
+   * **Faults.** At the start, the server uses `WARM_INDEXES` when there is no list, or
+     when the newest version is not valid. Later, it keeps what it holds, and writes the
+     fault to its log. A fault of the list never changes [`/readyz`](#start-and-stop).
+
+A [mirror](mirror.md) does not copy lists, so each region has its own.
 
 ## Start and stop
 
@@ -160,6 +209,8 @@ the free disk.
 | `REPLICA_READS_IN_FLIGHT` | 0 | Reads of local copies that may wait for the disk at once, for all searches together. 0 reads one after another on the search's own thread. A number above 0 is for indexes that are larger than the page cache, on a disk with a long latency: only the reads that the page cache cannot answer wait, on another thread (on Linux) |
 | `MAX_OPEN_COPIES` | 16384 | Copied files kept open. The server raises its limit of open files as far as it can, and lowers this number when it must |
 | `WARM_INDEXES` | None | Comma-separated indexes to copy at the start, most wanted first |
+| `WARM_LIST` | None | The name of the [warm list](#the-warm-list) to follow |
+| `WARM_LIST_INTERVAL_S` | 60 | How often the server looks for a new version of the list |
 | `WARM_OBJECTS` | `all` | `all`, or `vectors` for only the small objects and the vector objects |
 | `MAX_SWITCH_DELAY_S` | 300 | The limit of copy, then switch, at most 900. 0 turns it off |
 | `READY_WARM_TIMEOUT_S` | 900 | How long `/readyz` waits for the start list ([start and stop](#start-and-stop)) |

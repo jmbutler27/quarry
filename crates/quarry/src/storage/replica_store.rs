@@ -495,6 +495,15 @@ impl ReplicaStore {
       self.shared.start_copier(state);
    }
 
+   /// Take the pins of an index's copies, which then are ordinary copies.
+   pub fn unpin_index(&self, index: &str) {
+      let mut state = self.shared.lock();
+
+      for key in state.list_keys(index, |_, entry| entry.is_pinned) {
+         state.set_pinned(&key, false);
+      }
+   }
+
    /// Read the copies of these indexes, most wanted first, once, so that the page cache holds
    /// them: at most `max_bytes` of them, small ones first within an index. Returns the bytes
    /// read. The files just written are not always still in memory, because a kernel can give

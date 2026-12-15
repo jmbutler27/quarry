@@ -146,6 +146,14 @@ class Quarry {
       return settle(this.#native.deleteIndex(indexId));
    }
 
+   async putWarmList(list, indexes) {
+      return settle(this.#native.putWarmList(list, toJson(indexes, 'indexes')));
+   }
+
+   async getWarmList(list) {
+      return settle(this.#native.getWarmList(list));
+   }
+
    async setSettings(indexId, settings) {
       return settle(this.#native.setSettings(indexId, toJson(settings, 'settings')));
    }

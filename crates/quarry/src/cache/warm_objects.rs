@@ -1,12 +1,12 @@
 //! Which of an index's objects a host copies to its local replica ahead of its queries
 //! (docs/query.md#warming-a-new-worker).
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use crate::manifest::segment_entry::ObjectRole;
 
 /// Which objects of a warm index to copy.
-#[derive(Deserialize, Clone, Copy, Default, PartialEq, Eq, Debug)]
+#[derive(Deserialize, Serialize, Clone, Copy, Default, PartialEq, Eq, Debug)]
 #[serde(rename_all = "camelCase")]
 pub enum WarmObjects {
    /// Every object a query may read.

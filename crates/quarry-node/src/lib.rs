@@ -22,6 +22,7 @@ use quarry::producer::format::Filter;
 use quarry::producer::producer::{Producer, Status as CommitStatus, Transaction as OpenTransaction};
 use quarry::query::request::SearchRequest;
 use quarry::schema::index_schema::parse_index_schema;
+use quarry::servers::warm_list::WarmIndex;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use tokio::sync::Mutex;
@@ -142,6 +143,16 @@ impl Quarry {
 
    async fn try_delete_index(&self, index_id: String) -> Settled {
       to_json(&json!({ "epoch": self.get_opened()?.producer.delete_index(&index_id).await? }))
+   }
+
+   async fn try_put_warm_list(&self, list: String, indexes: String) -> Settled {
+      let indexes: Vec<WarmIndex> = from_json(&indexes, "a list of warm indexes")?;
+
+      to_json(&self.get_opened()?.producer.put_warm_list(&list, &indexes).await?)
+   }
+
+   async fn try_get_warm_list(&self, list: String) -> Settled {
+      to_json(&self.get_opened()?.producer.get_warm_list(&list).await?)
    }
 
    async fn try_set_settings(&self, index_id: String, settings: String) -> Settled {
@@ -269,6 +280,16 @@ impl Quarry {
    #[napi]
    pub async fn delete_index(&self, index_id: String) -> Result<JsOutcome> {
       settle(self.try_delete_index(index_id).await)
+   }
+
+   #[napi]
+   pub async fn put_warm_list(&self, list: String, indexes: String) -> Result<JsOutcome> {
+      settle(self.try_put_warm_list(list, indexes).await)
+   }
+
+   #[napi]
+   pub async fn get_warm_list(&self, list: String) -> Result<JsOutcome> {
+      settle(self.try_get_warm_list(list).await)
    }
 
    #[napi]

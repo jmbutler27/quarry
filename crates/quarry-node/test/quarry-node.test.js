@@ -259,6 +259,20 @@ test('deletes an index, which a later replace creates again', async () => {
    assert.deepEqual((await search()).hits.map((hit) => { return hit.id; }), [ 'two' ]);
 });
 
+test('writes a warm list for search servers, and reads it back', async () => {
+   assert.equal(await quarry.getWarmList('main'), null);
+
+   const first = await quarry.putWarmList('main', [ { index: INDEX } ]),
+         indexes = [ { index: 'new' }, { index: INDEX, objects: 'vectors' } ],
+         second = await quarry.putWarmList('main', indexes);
+
+   assert.ok(second > first, 'a later version sorts after an earlier one');
+   assert.deepEqual(await quarry.getWarmList('main'), { version: second, indexes });
+   await assert.rejects(quarry.putWarmList('main', [ { index: INDEX }, { index: INDEX } ]), hasCode('InvalidRequest'));
+   await assert.rejects(quarry.putWarmList('a/b', []), hasCode('InvalidRequest'));
+   await assert.rejects(quarry.putWarmList('main', [ { name: INDEX } ]), hasCode('InvalidRequest'));
+});
+
 test('copies the objects of an index to a local replica, at open and on request', async () => {
    const replicaDirectory = await mkdtemp(path.join(os.tmpdir(), 'quarry-node-replica-'));
 

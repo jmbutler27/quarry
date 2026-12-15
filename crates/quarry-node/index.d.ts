@@ -147,6 +147,17 @@ export type TransactionStatus =
    { state: 'applied'; epoch: number } |
    { state: 'rejected'; report: QuarantineReport };
 
+/** An index of a warm list. `objects` is `WARM_OBJECTS` of the server when omitted. */
+export interface WarmIndex {
+   index: string;
+   objects?: 'all' | 'vectors';
+}
+
+export interface WarmList {
+   version: string;
+   indexes: WarmIndex[];
+}
+
 /** Where an index stands (docs/producers.md#index-status). */
 export interface IndexStatus {
    index: string;
@@ -262,6 +273,16 @@ export class Quarry {
     * call did, or with a null epoch when storage has nothing of the index.
     */
    deleteIndex(indexId: string): Promise<{ epoch: number | null }>;
+
+   /**
+    * Tells the search servers that follow a list which indexes to hold, most wanted first
+    * (docs/server.md#the-warm-list). `indexes` is the whole list. Resolves with the name of
+    * the new version, which sorts after the name of every earlier one.
+    */
+   putWarmList(list: string, indexes: WarmIndex[]): Promise<string>;
+
+   /** The newest version of a list, or null when there is none. */
+   getWarmList(list: string): Promise<WarmList | null>;
 
    /** Commits a settings change alone. Resolves with the commit ID. */
    setSettings(indexId: string, settings: Record<string, number>): Promise<string>;

@@ -6,6 +6,7 @@ use std::str::FromStr;
 use std::time::Duration;
 
 use quarry::cache::warm_objects::WarmObjects;
+use quarry::servers::assert_valid_list;
 use quarry::storage::keys::assert_valid_index_id;
 
 const MIB: u64 = 1024 * 1024;
@@ -44,6 +45,10 @@ pub struct Config {
    pub hot_indexes: usize,
    pub max_open_copies: usize,
    pub warm_indexes: Vec<String>,
+
+   /// The list in the store that tells which indexes to hold, and how often to look at it.
+   pub warm_list: Option<String>,
+   pub warm_list_interval: Duration,
    pub warm_objects: WarmObjects,
    pub max_switch_delay: Duration,
    pub ready_warm_timeout: Duration,
@@ -127,6 +132,12 @@ impl Config {
          assert_valid_index_id(index).map_err(|err| format!("WARM_INDEXES: {err}"))?;
       }
 
+      let warm_list = env.get("WARM_LIST");
+
+      if let Some(list) = &warm_list {
+         assert_valid_list(list).map_err(|err| format!("WARM_LIST: {err}"))?;
+      }
+
       let max_switch_delay = env.seconds("MAX_SWITCH_DELAY_S", 300)?;
 
       if max_switch_delay.as_secs() > MAX_SWITCH_DELAY_S {
@@ -154,6 +165,8 @@ impl Config {
          hot_indexes: env.parse("HOT_INDEXES", 20)?,
          max_open_copies: env.at_least_one("MAX_OPEN_COPIES", 16_384)?,
          warm_indexes,
+         warm_list,
+         warm_list_interval: Duration::from_secs(env.at_least_one("WARM_LIST_INTERVAL_S", 60)? as u64),
          warm_objects,
          max_switch_delay,
          ready_warm_timeout: env.seconds("READY_WARM_TIMEOUT_S", 900)?,
@@ -196,6 +209,7 @@ mod tests {
       assert!(read(&[("REPLICA_MB", "10")]).unwrap_err().contains("QUARRY_BUCKET"));
       assert!(with(("QUARRY_DIRECTORY", "data")).contains("not both"));
       assert!(with(("CACHE_MB", "1g")).contains("CACHE_MB"));
+      assert!(with(("WARM_LIST", "a/b")).contains("WARM_LIST"));
       assert!(with(("WARM_INDEXES", "a,b/c")).contains("WARM_INDEXES"));
       assert!(with(("MAX_IN_FLIGHT", "0")).contains("MAX_IN_FLIGHT"));
       assert!(with(("WARM_OBJECTS", "some")).contains("WARM_OBJECTS"));
