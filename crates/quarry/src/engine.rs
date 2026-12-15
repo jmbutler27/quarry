@@ -12,7 +12,7 @@ use futures::future::join_all;
 use indexmap::IndexMap;
 
 use crate::build::builder::{BuildRecord, Builder, BuilderHost, BuilderOptions};
-use crate::build::log::{get_index_prefix, get_segment_prefix, list_all};
+use crate::build::log::{get_index_prefix, get_log_prefix, get_segment_prefix, list_all};
 use crate::build::rebuild_job::{RebuildMode, RebuildTask};
 use crate::build::settings::get_effective_settings;
 use crate::cache::index_heat::IndexHeat;
@@ -28,7 +28,7 @@ use crate::query::request::{normalize_request, Claim, NormalizedRequest, SearchR
 use crate::query::rewrite::{suggest_epoch, SuggestResponse};
 use crate::query::search::{search_epoch, EpochView, SearchContext, SearchResponse};
 use crate::query::segment_reader::{CachedObject, TieredStore};
-use crate::storage::blob_store::BlobStore;
+use crate::storage::blob_store::{BlobStore, ListOptions};
 use crate::storage::keys::assert_valid_index_id;
 
 const DEFAULT_CACHE_BYTES: u64 = 512 * 1024 * 1024;
@@ -337,7 +337,7 @@ impl Engine {
          return Ok(pinned.unwrap_or(newest));
       };
       let gone = || QuarryError::NotFound(format!("epoch {pinned} of {index_id} is too old to pin"));
-      let replacement = match self.get_manifest(index_id, pinned + 1).await {
+      let replacement = match self.get_replacement(index_id, pinned).await {
          Ok(manifest) => manifest,
          Err(QuarryError::NotFound(_)) => return Err(gone()),
          Err(err) => return Err(err),
@@ -348,6 +348,27 @@ impl Engine {
       match replaced_for > settings.rollback_seconds * 1000.0 {
          true => Err(gone()),
          false => Ok(pinned),
+      }
+   }
+
+   /// The manifest of the epoch that replaced another: the next one in the log, which is
+   /// not always the next number, because a mirrored log can leave out epochs.
+   async fn get_replacement(&self, index_id: &str, epoch: u64) -> Result<Arc<CachedManifest>> {
+      match self.get_manifest(index_id, epoch + 1).await {
+         Err(QuarryError::NotFound(_)) => {}
+         found => return found,
+      }
+
+      let options = ListOptions {
+         start_after: Some(format!("{}{}", get_index_prefix(index_id), get_log_key(epoch))),
+         delimiter: None,
+         limit: Some(1),
+      };
+      let listing = self.durable.list(&get_log_prefix(index_id), options).await?;
+
+      match listing.entries.first().and_then(|entry| get_epoch_from_log_key(&entry.key)) {
+         Some(next) => self.get_manifest(index_id, next).await,
+         None => Err(QuarryError::NotFound(format!("an epoch after {epoch} of {index_id}"))),
       }
    }
 
@@ -443,7 +464,7 @@ mod tests {
    use super::*;
    use crate::query::request::{Filter, NormalizedRequest};
    use crate::schema::index_schema::{list_exact_variants, list_text_field_variants};
-   use crate::storage::blob_store::{ByteRange, ListOptions};
+   use crate::storage::blob_store::ByteRange;
    use crate::storage::fs_blob_store::FsBlobStore;
    use crate::synonyms::expand::SynonymIndex;
    use crate::synonyms::synonym_set::parse_synonym_set;

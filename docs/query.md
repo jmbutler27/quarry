@@ -513,11 +513,11 @@ with NotFound.
 
 **A pin has an age limit.** A worker honors a pin only while the epoch is the newest that
 the worker knows, or was replaced no more than `rollbackSeconds` ago. The worker reads the
-time of the replacement from the manifest of the next epoch. An older pin fails with
-NotFound, also when the worker still has the old manifest and its objects in a cache. This
-limits how long a caller can read a deleted document, or a document with its old
-audiences, through a pin. A host that needs a shorter limit must not pass `epoch` from its
-callers.
+time of the replacement from the manifest of the next epoch that the log has, because a
+log can skip epoch numbers. An older pin fails with NotFound, also when the worker still
+has the old manifest and its objects in a cache. This limits how long a caller can read a
+deleted document, or a document with its old audiences, through a pin. A host that needs a
+shorter limit must not pass `epoch` from its callers.
 
 **Planned, not built:** the `head` check and HTTP 410 below. The engine makes no `head`
 request for a pinned epoch and has no distinct error for a pinned epoch that is gone. As
