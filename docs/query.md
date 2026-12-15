@@ -254,6 +254,10 @@ cost. A host whose instances have local disk can wrap the serving tier in a loca
      of them in flight for all the objects together. Thus the copy leaves the network to
      the queries that run at the same time. Small objects are copied several at once,
      because each one is a whole request.
+   * **It flushes each range to the disk.** The range counts against `streams` until then.
+     Thus, on Linux, a copy is whole only when the disk has its data. Otherwise the system
+     writes gigabytes after the copies are done, and the searches that read them wait for
+     the disk.
    * **It answers from a copy only when the copy is whole.** Until then, every read goes
      to the store, so no query reads a partial copy. After that, every ranged read of the
      object comes from the local file. The first such read opens the file, and later reads

@@ -920,7 +920,7 @@ impl Shared {
                   return Err(QuarryError::Other(format!("short read copying {key} at {offset}")));
                }
 
-               tokio::task::spawn_blocking(move || file.write_all_at(&bytes, offset))
+               tokio::task::spawn_blocking(move || write_flushed(&file, &bytes, offset))
                   .await
                   .map_err(|err| QuarryError::Other(format!("copy task failed: {err}")))?
                   .map_err(to_error)?;
@@ -950,6 +950,40 @@ impl Shared {
 
       read.inspect_err(|err| eprintln!("cannot read a local copy of {key}: {err}")).ok()
    }
+}
+
+/// Writes a range of a copy, and waits until the disk has it. Otherwise the kernel writes it
+/// later, and gigabytes of finished copies take the disk from the searches that read it.
+fn write_flushed(file: &File, bytes: &[u8], offset: u64) -> std::io::Result<()> {
+   file.write_all_at(bytes, offset)?;
+   flush(file, offset, bytes.len() as u64)
+}
+
+/// Not `fsync`, which also commits the file system's journal for each file: a copy need not
+/// outlive the process.
+#[cfg(target_os = "linux")]
+fn flush(file: &File, offset: u64, length: u64) -> std::io::Result<()> {
+   use std::os::fd::AsRawFd;
+
+   let flags = libc::SYNC_FILE_RANGE_WAIT_BEFORE | libc::SYNC_FILE_RANGE_WRITE | libc::SYNC_FILE_RANGE_WAIT_AFTER;
+
+   // SAFETY: the call takes no pointer, and the descriptor is open while `file` lives.
+   if unsafe { libc::sync_file_range(file.as_raw_fd(), offset as libc::off64_t, length as libc::off64_t, flags) } == 0 {
+      return Ok(());
+   }
+
+   let err = std::io::Error::last_os_error();
+
+   // Any other error is a file system that cannot flush a range, whose copy is still good.
+   match err.raw_os_error() {
+      Some(libc::EIO | libc::ENOSPC) => Err(err),
+      _ => Ok(()),
+   }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn flush(_: &File, _: u64, _: u64) -> std::io::Result<()> {
+   Ok(())
 }
 
 /// Reads a range of an open copy. The file of a removed copy stays readable while open.
