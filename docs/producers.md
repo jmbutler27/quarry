@@ -561,6 +561,20 @@ versions, such as the source's modification times, the second copy does no harm 
 first also applies. An operation applies only when its version is strictly greater than
 the document's stored version, so the copy changes nothing.
 
+**A retry has an age limit.** The index remembers the version of a delete, or of a filter
+delete, for `changeRetentionDays` (7 by default; see [settings](builder.md#settings)).
+After that, an older upsert of the deleted document applies, and brings the document back.
+Thus a producer must not send a change again, for example from a queue of failed messages,
+when the change is older than that. It must do one of these instead:
+
+   * Read the document from the source again. Write what the source has now, or delete the
+     document when the source does not have it.
+   * After a longer outage, or when the changed documents are not known, commit a
+     [replace](#replace).
+
+An old upsert of a document that still exists is safe at any age, because the document
+keeps its version.
+
 ### Open transactions
 
 An index setting, `maxTransactionSeconds` (default 86,400; allowed 600 to 604,800; see
