@@ -1017,10 +1017,13 @@ impl Shared {
          Some(file) => Ok(file),
          None => self.open_ready(key, copy).transpose()?,
       };
-      let (offset, length) = match range {
-         Some(range) => (range.offset.min(size), range.length.min(size.saturating_sub(range.offset))),
-         None => (0, size),
-      };
+      let ByteRange { offset, length } = range.unwrap_or(ByteRange { offset: 0, length: size });
+
+      // The store fails it, as every store must.
+      if offset.checked_add(length).is_none_or(|end| end > size) {
+         return None;
+      }
+
       let read = match opened {
          Ok(file) => self.local_reads.read(&file, offset, length).await.map_err(to_error),
          Err(err) => Err(err),
@@ -1568,6 +1571,20 @@ mod tests {
          assert_eq!(store.shared.lock().bytes, copies as u64 * BODY_BYTES);
          assert_eq!(std::fs::read_dir(&store.shared.options.directory).unwrap().count(), copies);
       }
+      std::fs::remove_dir_all(&root).unwrap();
+   }
+
+   #[tokio::test]
+   async fn a_range_past_the_end_of_an_object_fails_also_from_a_copy() {
+      let root = make_root();
+      let keys = ["indexes/a/s/1"];
+      let (store, _, _, _) = make_shared(&root, &keys, 4).await;
+
+      store.copy_index(&to_objects(&keys), CopyReason::Chosen, true);
+      wait_until_stopped(&store).await;
+      assert_eq!(store.get(keys[0], Some(ByteRange { offset: 40, length: 10 })).await.unwrap().len(), 10);
+      assert!(store.get(keys[0], Some(ByteRange { offset: 40, length: 11 })).await.is_err());
+      assert!(store.get(keys[0], Some(ByteRange { offset: 60, length: 1 })).await.is_err());
       std::fs::remove_dir_all(&root).unwrap();
    }
 
