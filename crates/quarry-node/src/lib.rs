@@ -140,6 +140,10 @@ impl Quarry {
       to_json(&self.get_opened()?.producer.index_status(&index_id, rejected_after).await?)
    }
 
+   async fn try_delete_index(&self, index_id: String) -> Settled {
+      to_json(&json!({ "epoch": self.get_opened()?.producer.delete_index(&index_id).await? }))
+   }
+
    async fn try_set_settings(&self, index_id: String, settings: String) -> Settled {
       let settings: IndexMap<String, f64> = from_json(&settings, "a map of setting names to numbers")?;
 
@@ -260,6 +264,11 @@ impl Quarry {
    #[napi]
    pub async fn index_status(&self, index_id: String, options: Option<String>) -> Result<JsOutcome> {
       settle(self.try_index_status(index_id, options).await)
+   }
+
+   #[napi]
+   pub async fn delete_index(&self, index_id: String) -> Result<JsOutcome> {
+      settle(self.try_delete_index(index_id).await)
    }
 
    #[napi]

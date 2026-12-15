@@ -333,6 +333,10 @@ impl Keeper {
       kept.refresh_at = now + (idle / IDLE_SHARE).clamp(MIN_REFRESH, MAX_REFRESH);
       kept.error = found.as_ref().err().map(RefreshError::from);
 
+      if self.engine.is_deleted(index) {
+         self.drop_copies(index, kept);
+      }
+
       let Some(target) = found? else {
          return Ok(Refreshed::Nothing);
       };
@@ -371,11 +375,15 @@ impl Keeper {
          eprintln!("{index} is larger than the disk that it can have; its searches read storage");
       }
 
+      self.drop_copies(index, kept);
+      kept.is_too_large = true;
+   }
+
+   fn drop_copies(&self, index: &str, kept: &mut Kept) {
       self.engine.set_local_epoch(index, None);
       self.replica.retain_index(index, &HashSet::new());
       kept.local = None;
       kept.target = None;
-      kept.is_too_large = true;
    }
 
    /// The newest epoch of an index and the objects of it to keep, or `None` when nothing

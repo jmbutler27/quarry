@@ -59,7 +59,8 @@ A run does seven steps in order.
 From the log listing, the retention set is:
 
    * the newest epoch;
-   * its parent (the epoch its manifest's `parentEpoch` names), if that entry exists;
+   * its parent (the epoch its manifest's `parentEpoch` names), if that entry exists, and
+     if the newest epoch does not [delete the index](producers.md#deleting-an-index);
    * every epoch superseded less than `rollbackSeconds` ago, among the newest 1,000
      entries.
 
@@ -229,7 +230,9 @@ List `changes/{indexId}/commits/` and compute the **cut**. The cut is the earlie
 commit-record timestamp that any remaining epoch could still need. It is the minimum of
 W(*m*) for every remaining log entry *m*. W(*m*) is the start of the entry's
 [window](builder.md#the-window), read from its state object. A replace is a commit record
-like any other, so it needs no rule of its own.
+like any other, so it needs no rule of its own. For an entry that deletes the index,
+W(*m*) is at least the second of the delete, because nothing committed before it can apply
+after it.
 
 Delete each commit record that meets both conditions:
 

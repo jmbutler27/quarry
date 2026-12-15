@@ -150,7 +150,7 @@ export type TransactionStatus =
 /** Where an index stands (docs/producers.md#index-status). */
 export interface IndexStatus {
    index: string;
-   state: 'missing' | 'live';
+   state: 'missing' | 'live' | 'deleted';
 
    /** The newest epoch, and when it was committed, in ISO form; null without one. */
    epoch: number | null;
@@ -254,6 +254,14 @@ export class Quarry {
     * call there, to see each rejection once. An index that does not exist is `missing`.
     */
    indexStatus(indexId: string, options?: { rejectedAfter?: number }): Promise<IndexStatus>;
+
+   /**
+    * Deletes an index (docs/producers.md#deleting-an-index). Searches find it no more within
+    * its `refreshSeconds`, and no running build can bring it back. A replace that begins
+    * later creates it again. Resolves with the epoch that deletes it, also when an earlier
+    * call did, or with a null epoch when storage has nothing of the index.
+    */
+   deleteIndex(indexId: string): Promise<{ epoch: number | null }>;
 
    /** Commits a settings change alone. Resolves with the commit ID. */
    setSettings(indexId: string, settings: Record<string, number>): Promise<string>;

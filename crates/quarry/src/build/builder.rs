@@ -49,14 +49,16 @@ use crate::build::delta::{
    PendingTransaction,
 };
 use crate::build::log::{get_commit_record_key, get_commits_prefix, get_index_prefix, get_log_prefix, list_all};
-use crate::build::quarantine::{write_reports, REASON_BUILD_FAILURE, REASON_FUTURE_DATED, REASON_NO_INDEX, REASON_ROLLED_BACK};
+use crate::build::quarantine::{
+   write_reports, REASON_BUILD_FAILURE, REASON_DELETED, REASON_FUTURE_DATED, REASON_NO_INDEX, REASON_ROLLED_BACK,
+};
 use crate::build::rebuild_job::{
    self, get_job_folder, get_merge_job_status, MergeJobStatus, RebuildMode, RebuildStage, RebuildTask, MERGE_JOB,
 };
 use crate::build::settings::{apply_settings_change, get_effective_settings, get_stored_settings, IndexSettings, DEFAULT_SETTINGS};
 use crate::build::state::{
-   advance_state, get_listing_start_after, get_window_start, is_future_dated, is_in_window, parse_state, serialize_state, HandledCommits,
-   RejectionList, StateObject,
+   advance_state, get_listing_start_after, get_name_seconds, get_window_start, is_future_dated, is_in_window, parse_state, serialize_state,
+   HandledCommits, RejectionList, StateObject,
 };
 use crate::clock::{Clock, SystemClock};
 use crate::errors::{QuarryError, Result};
@@ -105,6 +107,11 @@ pub struct EpochSnapshot {
 }
 
 impl EpochSnapshot {
+   /// Whether the index exists at this epoch, and is not deleted.
+   pub fn is_live(&self) -> bool {
+      self.manifest.deleted_at.is_none()
+   }
+
    /// Find a segment's entry as stored.
    pub fn get_raw_segment(&self, segment_id: &str) -> Option<&Value> {
       self.get_raw_segments().iter().find(|segment| segment.get("id").and_then(Value::as_str) == Some(segment_id))
@@ -446,6 +453,16 @@ impl PendingCommit {
 
    fn reject(&self, reason: impl Into<String>) -> Rejection {
       Rejection::new(&self.name, &self.key, reason)
+   }
+
+   /// Reject a transaction that began in a second before that of the last delete of the
+   /// index. Otherwise it would bring content of the deleted index into one that a replace
+   /// created since.
+   fn get_deletion_rejection(&self, snapshot: Option<&EpochSnapshot>) -> Option<Rejection> {
+      let deleted_at = snapshot?.state.deleted_at?;
+      let began_at = get_name_seconds(&self.transaction.as_ref().ok()?.record.begin)?;
+
+      (began_at < deleted_at / 1000).then(|| self.reject(REASON_DELETED))
    }
 }
 
@@ -971,7 +988,13 @@ impl Builder {
          Some(replace) if replace.is_replace() => Work::Rebuild { replace: replace.clone(), rejection },
          _ if is_merge_job_in_progress => Work::Merge,
          _ if is_merge_due && !is_merge_suspended && !is_job_in_progress && self.host.can_merge() => Work::Merge,
-         Some(large) if snapshot.is_some() && large.is_over_caps(&settings) => Work::Large { transaction: large.clone(), rejection: None },
+         // Always alone, also without an index: a batch stops before it, and would be empty.
+         Some(large) if large.is_over_caps(&settings) => {
+            let is_live = snapshot.as_ref().is_some_and(EpochSnapshot::is_live);
+            let rejection = large.get_deletion_rejection(snapshot.as_ref());
+
+            Work::Large { transaction: large.clone(), rejection: rejection.or_else(|| (!is_live).then(|| large.reject(REASON_NO_INDEX))) }
+         }
          Some(_) => Work::Delta { limit: None, first: None, reject_first: false },
          None if !future_dated.is_empty() => Work::Delta { limit: None, first: None, reject_first: false },
          None => {
@@ -1093,8 +1116,8 @@ impl Builder {
       Ok(Step::Record(Box::new(committed)))
    }
 
-   /// Reject a replace first in line when a rollback passed it, or when its rebuild claims
-   /// failed `mergeFailureLimit` times.
+   /// Reject a replace first in line when it began before a delete, when a rollback passed it,
+   /// or when its rebuild claims failed `mergeFailureLimit` times.
    async fn get_replace_rejection(
       &self,
       replace: &PendingCommit,
@@ -1102,6 +1125,10 @@ impl Builder {
       failed: &FailedClaims<'_>,
       limit: f64,
    ) -> Result<Option<Rejection>> {
+      if let Some(rejection) = replace.get_deletion_rejection(snapshot) {
+         return Ok(Some(rejection));
+      }
+
       let is_rolled_back = snapshot.is_some_and(|snapshot| replace.name.as_str() <= snapshot.state.get_rebuild_floor());
       let is_named = |claim: &ListedClaim| claim.body.kind == ClaimKind::Rebuild && claim.body.rebuild.as_deref() == Some(&replace.name);
 
@@ -1199,9 +1226,12 @@ impl Builder {
             changes.transactions = batch.len() as u64;
             handled.handled.extend(batch.iter().map(|commit| commit.name.clone()));
 
-            let Some((snapshot, parent)) = snapshot.zip(parent) else {
-               rejections.extend(batch.iter().map(|commit| commit.reject(REASON_NO_INDEX)));
-               return Ok(Built::Content(Box::new(self.assemble_rejections(None, rejections, handled, changes)?)));
+            let Some((snapshot, parent)) = snapshot.zip(parent).filter(|(snapshot, _)| snapshot.is_live()) else {
+               let reject =
+                  |commit: &&PendingCommit| commit.get_deletion_rejection(snapshot).unwrap_or_else(|| commit.reject(REASON_NO_INDEX));
+
+               rejections.extend(batch.iter().map(reject));
+               return Ok(Built::Content(Box::new(self.assemble_rejections(snapshot, rejections, handled, changes)?)));
             };
 
             if *reject_first {
@@ -1212,9 +1242,10 @@ impl Builder {
             let mut transactions = Vec::with_capacity(batch.len());
 
             for commit in &batch {
-               match &commit.transaction {
-                  Ok(transaction) => transactions.push(transaction.clone()),
-                  Err(rejection) => rejections.push(rejection.clone()),
+               match (&commit.transaction, commit.get_deletion_rejection(Some(snapshot))) {
+                  (Err(rejection), _) => rejections.push(rejection.clone()),
+                  (_, Some(rejection)) => rejections.push(rejection),
+                  (Ok(transaction), None) => transactions.push(transaction.clone()),
                }
             }
 
@@ -1561,6 +1592,9 @@ impl Builder {
          tombstones: Some(tombstones).filter(|tombstones| !tombstones.is_empty()),
          objects: IndexMap::new(),
          shared_dictionary,
+
+         // Only a replace ends a deletion. An epoch that rejects other transactions does not.
+         deleted_at: snapshot.and_then(|snapshot| snapshot.manifest.deleted_at).filter(|_| content.kind != EpochKind::Rebuild),
       };
 
       // The one list of the epoch's objects outside its segments: what the mirror copies

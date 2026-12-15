@@ -172,7 +172,7 @@ Every manifest records its `kind`:
 | `delta` | A batch of pending transactions | The previous segments, plus at most one new delta segment (several for a transaction over the epoch caps), with new tombstone files for touched segments | New: watermark, `recent`, `futureDated`, and `settingsThrough` updated |
 | `merge` | The previous epoch's segments | One new base with tombstoned documents removed | The previous epoch's, reused unchanged |
 | `rollback` | A copy of an earlier epoch's manifest | The earlier epoch's | New: a copy of the earlier epoch's, with `rebuildFloor` raised |
-| `advance` | A batch whose transactions changed no segments or tombstones, or a rejected replace | The previous epoch's segments and tombstones, reused | New: watermark, `recent`, `futureDated`, and `settingsThrough` updated |
+| `advance` | A batch whose transactions changed no segments or tombstones, or a rejected replace; or the [delete](producers.md#deleting-an-index) of the index, which a producer commits | The previous epoch's segments and tombstones, reused. A delete has none | New: watermark, `recent`, `futureDated`, and `settingsThrough` updated. For a delete: a copy of the previous epoch's, with `rebuildFloor` and `deletedAt` set |
 
 An `advance` epoch moves the watermark past transactions that were all stale, rejected,
 deletes of unknown documents, or settings-only (a commit record with no parts and no
@@ -547,14 +547,15 @@ One builder invocation builds one index. It can commit several epochs before it 
    3. **Choose the work.** In this order:
 
       * **A replace first in line.** If the first pending transaction is a replace, the
-        next epoch is a rebuild of that replace. In two conditions, the builder rejects
+        next epoch is a rebuild of that replace. In three conditions, the builder rejects
         the replace and does not build it (step 5). The first condition is that
         `mergeFailureLimit` or more rebuild claims that name the replace have
         [failed](#failed-claims). The second condition, in a stored-task mode, is that a
-        task of its job has `mergeFailureLimit`
-        [failed attempts](#attempts-and-rejection). While a stored-task job is
-        [in progress](#jobs-in-progress), the builder continues the job and starts no
-        merge.
+        task of its job has `mergeFailureLimit` [failed
+        attempts](#attempts-and-rejection). While a stored-task job is [in
+        progress](#jobs-in-progress), the builder continues the job and starts no merge. A
+        third condition applies to every transaction, also in the delta below: the index
+        was [deleted](producers.md#deleting-an-index) after the transaction began.
       * **A due merge.** Otherwise, if a merge trigger is true, the next epoch is a merge.
         This applies even when transactions are pending, so continuous writes cannot
         prevent merges. While the stored-task job of a merge is in progress, the builder

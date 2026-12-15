@@ -344,6 +344,15 @@ impl Remaining {
 
       Ok(get_ksuid_timestamp_seconds(watermark)? as f64 - self.settings.lag_seconds - self.settings.skew_tolerance_seconds)
    }
+
+   /// The earliest commit-record timestamp that this epoch can still need. What was committed
+   /// before the second of a delete also began before it, so it can never apply after it, and
+   /// no later watermark may ever come to free it.
+   fn get_cut(&self) -> Result<f64> {
+      let window = self.window_start()?;
+
+      Ok(self.manifest.deleted_at.map_or(window, |at| window.max((at / 1000) as f64)))
+   }
 }
 
 #[derive(Clone)]
@@ -915,9 +924,9 @@ impl<'a> Run<'a> {
       let listing = list_all(self.durable(), &commits_prefix, None, None).await?;
       let newest = &remaining[remaining.len() - 1];
       let settings = &newest.settings;
-      let windows = remaining.iter().map(Remaining::window_start).collect::<Result<Vec<f64>>>()?;
-      let cut = windows.iter().copied().fold(f64::INFINITY, f64::min);
-      let newest_window = windows[windows.len() - 1];
+      let cuts = remaining.iter().map(Remaining::get_cut).collect::<Result<Vec<f64>>>()?;
+      let cut = cuts.into_iter().fold(f64::INFINITY, f64::min);
+      let newest_window = newest.window_start()?;
       let handled: HashSet<&str> = newest.state.recent.iter().chain(&newest.state.future_dated).map(String::as_str).collect();
       let retention_millis = settings.change_retention_days * DAY_MILLIS as f64;
       let late_threshold = settings.lag_seconds - settings.skew_tolerance_seconds;
@@ -1127,7 +1136,8 @@ fn get_retained_epochs(log: &[LogItem], newest: &Manifest, now: i64) -> HashSet<
    let first_capped = log.len().saturating_sub(RETENTION_CAP);
    let mut retained = HashSet::from([log[log.len() - 1].epoch]);
 
-   retained.extend(newest.parent_epoch);
+   // Nothing follows the epoch that deletes an index, so its parent would stay forever.
+   retained.extend(newest.parent_epoch.filter(|_| newest.deleted_at.is_none()));
 
    for index in first_capped..log.len() - 1 {
       if ((now - log[index + 1].last_modified) as f64) < rollback_millis {

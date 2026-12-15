@@ -142,6 +142,10 @@ class Quarry {
       return settle(this.#native.indexStatus(indexId, toOptionalJson(options, 'options')));
    }
 
+   async deleteIndex(indexId) {
+      return settle(this.#native.deleteIndex(indexId));
+   }
+
    async setSettings(indexId, settings) {
       return settle(this.#native.setSettings(indexId, toJson(settings, 'settings')));
    }

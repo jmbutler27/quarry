@@ -524,7 +524,8 @@ stored size), and reads a manifest again when it needs one that it dropped.
       refresh interval) and retries the whole query once on the newest epoch. If the retry
       also fails, the query fails.
 
-An empty log means that the index does not exist. The query fails with an index-not-found
+An empty log means that the index does not exist, as does a newest epoch that
+[deletes it](producers.md#deleting-an-index). The query fails with an index-not-found
 error.
 
 Listings stay short because garbage collection keeps the log short. The retention set is

@@ -24,6 +24,12 @@ pub struct StateObject {
    #[serde(default, skip_serializing_if = "Option::is_none")]
    pub settings_through: Option<String>,
 
+   /// When the index was last deleted, in milliseconds since the Unix epoch. Unlike the
+   /// manifest's, it stays when a replace creates the index again, because a transaction that
+   /// began before the delete can be committed long after that.
+   #[serde(default, skip_serializing_if = "Option::is_none")]
+   pub deleted_at: Option<i64>,
+
    /// The transactions that this epoch and those before it rejected. Absent in an epoch of
    /// a builder that does not know the list, after which the next one starts a new list.
    #[serde(default, skip_serializing_if = "Option::is_none")]

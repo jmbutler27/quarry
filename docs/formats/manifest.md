@@ -154,6 +154,7 @@ of the example is complete: it has one entry for each of the epoch's
 | `tombstones` | Tombstone files, keyed by segment identifier |
 | `objects` | Length (`bytes`) and checksum (`crc64nvme`) of each of the epoch's [objects outside segments](#objects-outside-segments), keyed by its path, and of nothing else |
 | `sharedDictionary` | The epoch's [shared dictionary](lexical.md#shared-dictionary-bssd). `index` and `blocks` are the keys of its two objects (listed in `objects`). The two objects are in one `shared/{ksuid}/` folder named by a fresh KSUID. `segments` is the IDs of the segments that it covers, which number its entries. A rebuild or merge writes one for its segments. Any other epoch keeps its parent's. Absent when the epoch has no segments |
+| `deletedAt` | When the index was [deleted](../producers.md#deleting-an-index), in milliseconds since the Unix epoch. The epoch is then of kind `advance`, with no segments and a schema with no fields. Each later epoch keeps it, until a rebuild or a rollback. Absent otherwise |
 
 ### `stats`
 
@@ -316,6 +317,7 @@ the manifest's size does not depend on write traffic.
    "lastRebuild": "2Ia7Lk3oK0yJ6m1VnQx8pT5sRbE",     // the replace this epoch's base descends from
    "rebuildFloor": "2Ia7Lk3oK0yJ6m1VnQx8pT5sRbE",    // replaces at or below this are never applied
    "settingsThrough": "2Ib1Zp6vN3dC7f1WyKs4gX6tMbG", // last commit record whose settings were applied
+   "deletedAt": 1793415600000,                       // when the index was last deleted, if it was
    "rejections": { "from": 1, "list": [] }            // rejected transactions, by epoch
 }
 ```
@@ -328,6 +330,7 @@ the manifest's size does not depend on write traffic.
 | `lastRebuild` | The commit ID of the replace this epoch's base descends from |
 | `rebuildFloor` | A replace whose commit ID is at or below this is never applied; a replay that reaches one rejects it with reason `rolled back`. Optional, defaulting to `lastRebuild`. Raised by a rollback |
 | `settingsThrough` | The last commit record whose settings were applied. A transaction's settings apply only when its commit record's name sorts after this |
+| `deletedAt` | When the index was last [deleted](../producers.md#deleting-an-index), in milliseconds since the Unix epoch. Every later epoch keeps it, also after a replace creates the index again, and a transaction that began in a second before it is rejected. A rollback restores that of the earlier epoch. Optional |
 | `rejections` | The transactions that were rejected ([index status](../producers.md#index-status)): `list`, by ascending epoch, each with the keys of its [quarantine report](../producers.md#quarantine) but `builder`, and `rejectedAt`, in milliseconds since the Unix epoch; and `from`, the first epoch since which `list` has every rejection. Optional. An epoch whose parent has none starts a new list with `from` as its own number |
 | `dropped` | **Planned, not built:** this field. The state object has no `dropped` today; a [build record](../observability.md#build-records)'s `droppedSurvivors` lists these IDs. As designed, only in a `rebuild` epoch's state object, and only when the replace changed the schema and some survivors did not validate against it: their document IDs, in ascending UTF-8 byte order. Optional, empty when omitted; never carried to a later state object ([the builder loop](../builder.md#the-builder-loop), step 5) |
 

@@ -108,6 +108,12 @@ pub struct Manifest {
    /// One dictionary for the listed segments, so a lookup reads one block in all.
    #[serde(default, skip_serializing_if = "Option::is_none")]
    pub shared_dictionary: Option<SharedDictionaryRef>,
+
+   /// When the index was deleted, in milliseconds since the Unix epoch
+   /// (docs/producers.md#deleting-an-index). The epoch is then empty, and the index does
+   /// not exist until a replace creates it again.
+   #[serde(default, skip_serializing_if = "Option::is_none")]
+   pub deleted_at: Option<i64>,
 }
 
 fn pad_epoch(epoch: u64) -> String {

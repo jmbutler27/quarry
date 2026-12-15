@@ -232,6 +232,33 @@ test('tells where an index stands, and what was rejected', async () => {
    await assert.rejects(quarry.indexStatus('standing', { rejectedAfter: -1 }), hasCode('InvalidArg'));
 });
 
+test('deletes an index, which a later replace creates again', async () => {
+   const load = async (id) => {
+      const replace = await quarry.beginReplace('gone', { schema: SCHEMA });
+
+      await replace.upsert(makeDocument(id, 'Harbor', [ 'news' ]));
+      await replace.commit();
+      await quarry.build('gone');
+   };
+
+   assert.deepEqual(await quarry.deleteIndex('gone'), { epoch: null });
+   await load('one');
+   assert.deepEqual(await quarry.deleteIndex('gone'), { epoch: 2 });
+   assert.deepEqual(await quarry.deleteIndex('gone'), { epoch: 2 });
+   assert.equal((await quarry.indexStatus('gone')).state, 'deleted');
+   await assert.rejects(quarry.begin('gone'), hasCode('InvalidRequest'));
+
+   const search = async () => {
+      const reader = await open({ dataDirectory, cacheMb: 16 });
+
+      return reader.search({ index: 'gone', tokens: { exact: [ 'harbor' ] } });
+   };
+
+   await assert.rejects(search(), hasCode('NotFound'));
+   await load('two');
+   assert.deepEqual((await search()).hits.map((hit) => { return hit.id; }), [ 'two' ]);
+});
+
 test('copies the objects of an index to a local replica, at open and on request', async () => {
    const replicaDirectory = await mkdtemp(path.join(os.tmpdir(), 'quarry-node-replica-'));
 

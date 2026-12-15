@@ -229,7 +229,7 @@ open commits.
 
 | Field | Meaning |
 | --- | --- |
-| `state` | `missing` or `live` |
+| `state` | `missing`, `live`, or [`deleted`](#deleting-an-index) |
 | `epoch`, `committedAt` | The newest epoch, and when it was committed |
 | `appliedThrough` | A commit ID. Every transaction that storage shows with that ID or an earlier one is applied or rejected. A producer whose `commit` returned an ID knows that its transaction is handled when `appliedThrough` is the same or later. It can go back, because a commit record can arrive late ([the window](builder.md#the-window)) |
 | `pending` | `transactions`, how many committed transactions no epoch has handled, and `oldest`, the commit ID of the first |
@@ -246,6 +246,52 @@ transactions. `isRejectedComplete` is false when the list does not reach back to
 `rejected_after`. That is also so after an epoch of a builder that is older than this
 list. Then [`status`](#status) of a commit tells, or the
 [quarantine reports](#quarantine).
+
+### Deleting an index
+
+**`Producer::delete_index(index)`** deletes an index. It commits a new epoch that has
+nothing in it and that has `deletedAt` in its [manifest](formats/manifest.md#top-level).
+It returns that epoch, and changes nothing when the index is deleted already. It also
+deletes an index that has no epoch yet, but has a commit record or a part in storage. When
+storage has nothing of the index, it returns no epoch. Then a first replace that is open,
+and that has written no part yet, can still create the index.
+
+**Never delete the files of an index to delete the index.** A builder that runs at the
+time, or that was paused for days, can then commit an epoch whose objects are gone. With
+the deleted epoch, that builder finds its epoch number taken, and can only lose.
+
+   * **Searches** find the index no more when their worker has the new epoch, within
+     `refreshSeconds`. This also ends [pins](query.md#pinned-epochs), and the wait of
+     [copy, then switch](query.md#copy-then-switch).
+   * **Transactions.** A builder rejects each transaction, replace or not, that *began* in
+     a second before that of the delete, also when the index was created again since.
+     Otherwise a long load or a late change would bring old content back. The clock of its
+     producer gives the time, in whole seconds, so a transaction that began in the same
+     second as the delete is not rejected for this reason. Until a replace creates the
+     index again, a builder rejects every other change too. A replace that begins later
+     creates the index, with a schema of its own and the settings that the index had.
+   * **The clock of the producer that deletes** gives the time of the delete. When that
+     clock is ahead, builders reject every later transaction until that time has passed.
+     To repair this sooner, [roll back](builder.md#rollback) to the epoch before the
+     delete, delete the index again with a correct clock, and then load it. A second
+     delete alone changes nothing while the index is deleted.
+   * **Epoch numbers go on.** Thus no worker and no [mirror](mirror.md) meets two
+     different epochs with one number. A mirror copies the deleted epoch, so its target is
+     deleted too.
+   * **To undo a delete,** [roll back](builder.md#rollback) to the epoch before it, while
+     `rollbackSeconds` has not passed.
+   * **The data** stays until then. [Garbage collection](garbage-collection.md) removes it
+     later, and keeps only the deleted epoch and its state object. Commit records and
+     parts go after `changeRetentionDays`.
+
+**Hosts of version 0.6.0 and earlier** do not know `deletedAt`. Their searches find an
+empty index, and refuse a request that names one of its fields, because it has none. Their
+builders reject changes, and each replace that was committed before the delete. But they
+accept a replace that began before the delete and was committed after it, and, when the
+index exists again, such a change. And an epoch
+that such a builder commits has no `deletedAt`, in the manifest or in the state object. So
+the index is then empty, and not deleted, and newer builders too accept a transaction that
+began before the delete. Delete it again when every builder is newer.
 
 ### Validation
 

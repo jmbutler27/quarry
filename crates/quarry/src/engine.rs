@@ -172,6 +172,9 @@ struct CachedEpoch {
    /// here because the manifest cache can drop the manifest before the next refresh.
    refresh_millis: f64,
 
+   /// Whether the newest epoch, once its manifest is read, deletes the index.
+   is_deleted: bool,
+
    /// When a listing that has not succeeded started.
    listing_at: Option<i64>,
 
@@ -191,6 +194,7 @@ impl CachedEpoch {
          epoch,
          confirmed_at: 0,
          refresh_millis: DEFAULT_SETTINGS.refresh_seconds * 1000.0,
+         is_deleted: false,
          listing_at: None,
          served: 0,
          local: None,
@@ -204,6 +208,7 @@ impl CachedEpoch {
 
          self.waiting.push(FoundEpoch { epoch: newest, due_at });
          self.epoch = newest;
+         self.is_deleted = false;
       }
       self.confirmed_at = now;
       self.listing_at = None;
@@ -245,7 +250,22 @@ struct CachedManifest {
    /// The sizes of the epoch's objects outside its segments, by their paths.
    object_bytes: HashMap<String, u64>,
    settings: Option<IndexMap<String, f64>>,
+   is_deleted: bool,
    view: Arc<EpochView>,
+}
+
+impl CachedManifest {
+   /// The manifest, unless its epoch deletes the index.
+   fn check_live(self: Arc<Self>) -> Result<Arc<CachedManifest>> {
+      match self.is_deleted {
+         true => Err(make_deleted_error(&self.view.index)),
+         false => Ok(self),
+      }
+   }
+}
+
+fn make_deleted_error(index_id: &str) -> QuarryError {
+   QuarryError::NotFound(format!("index {index_id} is deleted"))
 }
 
 /// The engine's entry points (docs/run-modes.md). Query workers keep each index's newest
@@ -320,7 +340,7 @@ impl Engine {
 
       self.record_query(&request.index);
 
-      let manifest = self.get_manifest(&request.index, epoch).await?;
+      let manifest = self.get_manifest(&request.index, epoch).await?.check_live()?;
       let normalized = normalize_request(request, &manifest.view.schema)?;
 
       Ok((manifest, normalized))
@@ -345,7 +365,7 @@ impl Engine {
 
    /// [`list_query_objects`](Self::list_query_objects) for one epoch, the newest or not.
    pub async fn list_epoch_objects(&self, index_id: &str, epoch: u64) -> Result<Vec<QueryObject>> {
-      let manifest = self.get_manifest(index_id, epoch).await?;
+      let manifest = self.get_manifest(index_id, epoch).await?.check_live()?;
       let view = &manifest.view;
       let prefix = get_index_prefix(index_id);
       let shared = view.shared_dictionary.iter().flat_map(|shared| {
@@ -404,7 +424,7 @@ impl Engine {
 
       self.record_query(index_id);
 
-      let manifest = self.get_manifest(index_id, epoch).await?;
+      let manifest = self.get_manifest(index_id, epoch).await?.check_live()?;
 
       get_epoch(&self.context, &manifest.view, ids, claims.as_deref().unwrap_or(&[])).await
    }
@@ -472,6 +492,12 @@ impl Engine {
    /// with old audiences, for longer than that.
    async fn resolve_epoch(&self, index_id: &str, pinned: Option<u64>) -> Result<u64> {
       let newest = self.find_newest_epoch(index_id).await?;
+
+      // Also while searches would stay on the local epoch: a deleted index must not go on.
+      if self.is_deleted(index_id) {
+         return Err(make_deleted_error(index_id));
+      }
+
       let Some(pinned) = pinned else {
          let now = self.clock.now();
 
@@ -488,7 +514,7 @@ impl Engine {
          Err(QuarryError::NotFound(_)) => return Err(gone()),
          Err(err) => return Err(err),
       };
-      let settings = get_effective_settings(self.get_manifest(index_id, newest).await?.settings.as_ref());
+      let settings = get_effective_settings(self.get_manifest(index_id, newest).await?.check_live()?.settings.as_ref());
       let replaced_for = (self.clock.now() - replacement.view.created_at_millis) as f64;
 
       match replaced_for > settings.rollback_seconds * 1000.0 {
@@ -528,6 +554,11 @@ impl Engine {
          cached.local = epoch;
          cached.waiting.retain(|waiting| epoch.is_none_or(|epoch| waiting.epoch > epoch));
       }
+   }
+
+   /// Whether the newest epoch of an index is known to delete it.
+   pub fn is_deleted(&self, index_id: &str) -> bool {
+      lock(&self.epochs).get(index_id).is_some_and(|cached| cached.is_deleted)
    }
 
    /// The epoch that an index's searches read last, and the newest known, when a search has
@@ -595,7 +626,16 @@ impl Engine {
    async fn get_manifest(&self, index_id: &str, epoch: u64) -> Result<Arc<CachedManifest>> {
       assert_valid_index_id(index_id)?;
 
-      self.manifests.get_or_load(&get_manifest_key(index_id, epoch), || self.read_manifest(index_id, epoch)).await
+      let manifest = self.manifests.get_or_load(&get_manifest_key(index_id, epoch), || self.read_manifest(index_id, epoch)).await?;
+
+      // Here and not where it is read, because a pin can read it before the log shows it.
+      if manifest.is_deleted {
+         if let Some(cached) = lock(&self.epochs).get_mut(index_id).filter(|cached| cached.epoch == epoch) {
+            cached.is_deleted = true;
+         }
+      }
+
+      Ok(manifest)
    }
 
    /// Read and parse a manifest, with its stored size.
@@ -620,7 +660,15 @@ impl Engine {
 
       let object_bytes = manifest.objects.iter().map(|(path, object)| (path.clone(), object.bytes)).collect();
 
-      Ok((Arc::new(CachedManifest { object_bytes, settings: manifest.settings, view: Arc::new(view) }), bytes.len() as u64))
+      Ok((
+         Arc::new(CachedManifest {
+            object_bytes,
+            settings: manifest.settings,
+            is_deleted: manifest.deleted_at.is_some(),
+            view: Arc::new(view),
+         }),
+         bytes.len() as u64,
+      ))
    }
 }
 

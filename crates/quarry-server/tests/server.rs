@@ -379,6 +379,31 @@ async fn moves_to_a_new_epoch_when_it_is_local_and_drops_the_old_one() {
 }
 
 #[tokio::test]
+async fn drops_the_copies_of_a_deleted_index_and_answers_404() {
+   let harness = Harness::new(&["test"], &[("WARM_INDEXES", "test")]).await;
+
+   harness.wait_for_local("test", 1).await;
+   assert!(harness.get_replica_bytes().await > 0);
+   Producer::new(harness.store.clone()).delete_index("test").await.unwrap();
+
+   for _ in 0..400 {
+      harness.search("test").await;
+      harness.app.keeper.step().await;
+
+      if harness.get_replica_bytes().await == 0 {
+         break;
+      }
+      tokio::time::sleep(Duration::from_millis(10)).await;
+   }
+
+   let search = harness.search("test").await;
+
+   assert_eq!((search.status, &search.body["error"]["kind"]), (StatusCode::NOT_FOUND, &json!("notFound")));
+   assert_eq!(harness.get_replica_bytes().await, 0);
+   assert_eq!(harness.get_index("test").await["localEpoch"], Value::Null);
+}
+
+#[tokio::test]
 async fn without_a_switch_delay_searches_follow_the_newest_epoch() {
    let harness = Harness::new(&["test"], &[("WARM_INDEXES", "test"), ("MAX_SWITCH_DELAY_S", "0")]).await;
 
@@ -666,6 +691,32 @@ async fn a_warm_request_that_does_not_fit_keeps_the_copies_there_are() {
    assert!(warm.body["failed"][0]["error"].as_str().unwrap().contains("bytes of disk"), "{}", warm.body);
    assert_eq!(harness.get_index("a").await["localEpoch"], 1);
    assert_eq!(harness.get_replica_bytes().await, 2 * bytes);
+}
+
+#[tokio::test]
+async fn a_deleted_index_that_nobody_searches_is_kept_no_more() {
+   let harness = Harness::new(&["test"], &[("REPLICA_MIN_QUERIES", "1.5")]).await;
+
+   let is_kept = || harness.app.keeper.get_stats().iter().any(|stats| stats.index == "test");
+
+   for _ in 0..2 {
+      harness.search("test").await;
+   }
+   harness.wait_for_local("test", 1).await;
+   Producer::new(harness.store.clone()).delete_index("test").await.unwrap();
+
+   while harness.get_index("test").await["localEpoch"] != Value::Null {
+      harness.search("test").await;
+      harness.app.keeper.step().await;
+      tokio::time::sleep(Duration::from_millis(10)).await;
+   }
+   assert!(is_kept(), "a replace can create it again");
+
+   tokio::time::pause();
+   tokio::time::advance(Duration::from_secs(601)).await;
+   tokio::time::resume();
+   harness.app.keeper.step().await;
+   assert!(!is_kept());
 }
 
 #[tokio::test]
