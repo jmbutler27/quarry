@@ -504,12 +504,12 @@ stored size), and reads a manifest again when it needs one that it dropped.
       cached epoch, the cached epoch is still the newest. In both cases, record the
       confirmation time.
    2. **If the listing fails** (an error or the 4-second timeout), continue to serve the
-      cached epoch and try the listing again on the next query. A worker can do this for
-      at most 15 minutes after the refresh time of the cached epoch, that is, until 15
-      minutes after the moment when the listing first became due. After that, the worker
-      fails the queries of the index. It does not serve an epoch that garbage collection
-      has possibly deleted. A worker with no cached epoch has no epoch to serve, and fails
-      the query.
+      cached epoch, and try the listing again on the first query after 10 seconds. A
+      worker can do this for at most 15 minutes after the refresh time of the cached
+      epoch, that is, until 15 minutes after the moment when the listing first became due.
+      After that, the worker fails the queries of the index. It does not serve an epoch
+      that garbage collection has possibly deleted. A worker with no cached epoch has no
+      epoch to serve, and fails the query.
    3. **Get the manifest.** If the manifest of the chosen epoch is not cached, read
       `log/{epoch}.json` from the durable tier. Manifests never change, so a cached
       manifest is valid while its log entry exists.

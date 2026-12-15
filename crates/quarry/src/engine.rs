@@ -34,6 +34,11 @@ use crate::storage::keys::assert_valid_index_id;
 const DEFAULT_CACHE_BYTES: u64 = 512 * 1024 * 1024;
 const DEFAULT_MANIFEST_CACHE_BYTES: u64 = 64 * 1024 * 1024;
 const DEFAULT_MAX_SWITCH_DELAY_MILLIS: i64 = 300_000;
+
+/// How long after a listing of a log starts another search uses the epoch that is known, when
+/// that listing has not succeeded. Without it, each search of an index waits for the timeout
+/// of its own listing when storage does not answer.
+const LIST_PAUSE_MILLIS: i64 = 10_000;
 const LIST_TIMEOUT: Duration = Duration::from_millis(2000);
 const STALE_LIMIT_MILLIS: f64 = 15.0 * 60.0 * 1000.0;
 
@@ -157,6 +162,9 @@ struct CachedEpoch {
    /// here because the manifest cache can drop the manifest before the next refresh.
    refresh_millis: f64,
 
+   /// When a listing that has not succeeded started.
+   listing_at: Option<i64>,
+
    /// The newest epoch that a search that names no epoch has read, or 0.
    served: u64,
 
@@ -173,6 +181,7 @@ impl CachedEpoch {
          epoch,
          confirmed_at: 0,
          refresh_millis: DEFAULT_SETTINGS.refresh_seconds * 1000.0,
+         listing_at: None,
          served: 0,
          local: None,
          waiting: Vec::new(),
@@ -187,6 +196,21 @@ impl CachedEpoch {
          self.epoch = newest;
       }
       self.confirmed_at = now;
+      self.listing_at = None;
+   }
+
+   /// Note that a listing starts, or return the known epoch to use in its place: while
+   /// another listing runs or has just failed, and the known epoch is not too old to use.
+   fn start_listing(&mut self, now: i64) -> Option<u64> {
+      let is_paused = self.listing_at.is_some_and(|at| (0..LIST_PAUSE_MILLIS).contains(&(now - at)));
+      let is_usable = ((now - self.confirmed_at) as f64) < self.refresh_millis + STALE_LIMIT_MILLIS;
+
+      if is_paused && is_usable {
+         return Some(self.epoch);
+      }
+
+      self.listing_at = Some(now);
+      None
    }
 
    /// The epoch for a search that names none: the local one while a newer one has waited
@@ -208,6 +232,8 @@ impl CachedEpoch {
 /// What a worker keeps of one epoch's manifest: its settings, for the refresh interval,
 /// and the view queries read, built once rather than per query.
 struct CachedManifest {
+   /// The sizes of the epoch's objects outside its segments, by their paths.
+   object_bytes: HashMap<String, u64>,
    settings: Option<IndexMap<String, f64>>,
    view: Arc<EpochView>,
 }
@@ -303,7 +329,7 @@ impl Engine {
       let shared = view.shared_dictionary.iter().flat_map(|shared| {
          [(&shared.index, ObjectRole::Small), (&shared.blocks, ObjectRole::Dictionary)].map(|(path, role)| QueryObject {
             key: format!("{prefix}{path}"),
-            bytes: None,
+            bytes: manifest.object_bytes.get(path).copied(),
             role,
          })
       });
@@ -500,6 +526,10 @@ impl Engine {
          return Ok(epoch);
       }
 
+      if let Some(epoch) = lock(&self.epochs).get_mut(index_id).and_then(|cached| cached.start_listing(now)) {
+         return Ok(epoch);
+      }
+
       match self.list_newest_epoch(index_id, cached.map(|(epoch, ..)| epoch)).await {
          Ok(newest) => {
             let mut epochs = lock(&self.epochs);
@@ -563,7 +593,9 @@ impl Engine {
          cached.refresh_millis = get_effective_settings(manifest.settings.as_ref()).refresh_seconds * 1000.0;
       }
 
-      Ok((Arc::new(CachedManifest { settings: manifest.settings, view: Arc::new(view) }), bytes.len() as u64))
+      let object_bytes = manifest.objects.iter().map(|(path, object)| (path.clone(), object.bytes)).collect();
+
+      Ok((Arc::new(CachedManifest { object_bytes, settings: manifest.settings, view: Arc::new(view) }), bytes.len() as u64))
    }
 }
 
