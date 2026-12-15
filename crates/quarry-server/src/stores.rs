@@ -8,7 +8,7 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use quarry::cache::index_heat::IndexHeat;
 use quarry::errors::{QuarryError, Result};
-use quarry::storage::blob_store::{BlobMetadata, BlobStore, ByteRange, ListOptions, ListResult};
+use quarry::storage::blob_store::{BlobMetadata, BlobStore, ByteRange, ListOptions, ListResult, PutResult};
 use quarry::storage::disk_cache::{DiskCache, DiskCacheOptions};
 use quarry::storage::fs_blob_store::FsBlobStore;
 use quarry::storage::replica_store::{Eviction, ReplicaOptions, ReplicaStore};
@@ -62,6 +62,14 @@ impl BlobStore for LimitedStore {
 
    async fn list(&self, prefix: &str, options: ListOptions) -> Result<ListResult> {
       limit_time(self.inner.list(prefix, options)).await
+   }
+
+   async fn put_if_absent(&self, key: &str, body: Bytes, crc64nvme: &str) -> Result<PutResult> {
+      limit_time(self.inner.put_if_absent(key, body, crc64nvme)).await
+   }
+
+   async fn delete(&self, key: &str) -> Result<()> {
+      limit_time(self.inner.delete(key)).await
    }
 }
 

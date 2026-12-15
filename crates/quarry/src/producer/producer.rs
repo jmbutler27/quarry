@@ -36,6 +36,7 @@ use crate::producer::format::{
    Operation, PartEntry, TransactionIds, FORMAT_VERSION, MAX_PARTS, MAX_PART_BYTES, MAX_VERSION, PLAIN_FORMAT_VERSION,
 };
 use crate::schema::index_schema::{get_schema_hash, parse_index_schema, IndexSchema};
+use crate::servers::status::{list_servers, ServerStatus};
 use crate::servers::warm_list::{get_warm_list, put_warm_list, WarmIndex, WarmList};
 use crate::storage::blob_store::{BlobStore, ListOptions, PutResult};
 use crate::storage::create_with_confirmation::create_with_confirmation;
@@ -595,6 +596,12 @@ impl Producer {
    /// The newest version of a list, or `None` when there is none.
    pub async fn get_warm_list(&self, list: &str) -> Result<Option<WarmList>> {
       get_warm_list(self.store.as_ref(), list).await
+   }
+
+   /// What each search server that follows a list has on its disk, without the servers that
+   /// are gone (docs/server.md#the-server-status).
+   pub async fn list_servers(&self, list: &str) -> Result<Vec<ServerStatus>> {
+      list_servers(self.store.as_ref(), self.clock.as_ref(), list).await
    }
 
    /// Report what became of a committed transaction. It reads the live manifest and its

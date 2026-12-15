@@ -126,6 +126,7 @@ indexes/{indexId}/
       words.bin                              word list, when the schema lists words (BSWL)
 servers/
    warm/{list}/{ksuid}.json                  versions of a warm list, which tells servers what to hold
+   status/{list}/{server}/{number}.json      what each search server has on its disk
 ```
 
 The four-letter codes are the file magic numbers of the binary formats

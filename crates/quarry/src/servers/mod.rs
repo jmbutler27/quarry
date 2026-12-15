@@ -1,6 +1,8 @@
 //! What search servers and producers tell each other through storage, under `servers/`:
-//! which indexes the servers must hold (docs/server.md#the-warm-list).
+//! which indexes the servers must hold (docs/server.md#the-warm-list), and what each server
+//! has on its disk (docs/server.md#the-server-status).
 
+pub mod status;
 pub mod warm_list;
 
 use crate::errors::{QuarryError, Result};

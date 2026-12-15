@@ -155,6 +155,10 @@ impl Quarry {
       to_json(&self.get_opened()?.producer.get_warm_list(&list).await?)
    }
 
+   async fn try_list_servers(&self, list: String) -> Settled {
+      to_json(&self.get_opened()?.producer.list_servers(&list).await?)
+   }
+
    async fn try_set_settings(&self, index_id: String, settings: String) -> Settled {
       let settings: IndexMap<String, f64> = from_json(&settings, "a map of setting names to numbers")?;
 
@@ -290,6 +294,11 @@ impl Quarry {
    #[napi]
    pub async fn get_warm_list(&self, list: String) -> Result<JsOutcome> {
       settle(self.try_get_warm_list(list).await)
+   }
+
+   #[napi]
+   pub async fn list_servers(&self, list: String) -> Result<JsOutcome> {
+      settle(self.try_list_servers(list).await)
    }
 
    #[napi]

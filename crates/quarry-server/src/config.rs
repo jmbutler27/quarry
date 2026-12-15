@@ -7,6 +7,7 @@ use std::time::Duration;
 
 use quarry::cache::warm_objects::WarmObjects;
 use quarry::servers::assert_valid_list;
+use quarry::servers::status::MAX_STATUS_INTERVAL_SECONDS;
 use quarry::storage::keys::assert_valid_index_id;
 
 const MIB: u64 = 1024 * 1024;
@@ -49,6 +50,9 @@ pub struct Config {
    /// The list in the store that tells which indexes to hold, and how often to look at it.
    pub warm_list: Option<String>,
    pub warm_list_interval: Duration,
+
+   /// How often the server writes its status at least, or `None` to write none.
+   pub status_interval: Option<Duration>,
    pub warm_objects: WarmObjects,
    pub max_switch_delay: Duration,
    pub ready_warm_timeout: Duration,
@@ -138,6 +142,17 @@ impl Config {
          assert_valid_list(list).map_err(|err| format!("WARM_LIST: {err}"))?;
       }
 
+      let status_interval = match env.parse("WRITE_STATUS", false)? {
+         true if warm_list.is_none() => return Err("WRITE_STATUS needs a WARM_LIST".to_string()),
+         true => Some(env.at_least_one("STATUS_INTERVAL_S", MAX_STATUS_INTERVAL_SECONDS as usize)? as u64),
+         false => None,
+      };
+
+      if status_interval.is_some_and(|seconds| seconds > MAX_STATUS_INTERVAL_SECONDS) {
+         return Err(format!("STATUS_INTERVAL_S must be at most {MAX_STATUS_INTERVAL_SECONDS}"));
+      }
+
+      let status_interval = status_interval.map(Duration::from_secs);
       let max_switch_delay = env.seconds("MAX_SWITCH_DELAY_S", 300)?;
 
       if max_switch_delay.as_secs() > MAX_SWITCH_DELAY_S {
@@ -167,6 +182,7 @@ impl Config {
          warm_indexes,
          warm_list,
          warm_list_interval: Duration::from_secs(env.at_least_one("WARM_LIST_INTERVAL_S", 60)? as u64),
+         status_interval,
          warm_objects,
          max_switch_delay,
          ready_warm_timeout: env.seconds("READY_WARM_TIMEOUT_S", 900)?,
@@ -211,6 +227,7 @@ mod tests {
       assert!(with(("CACHE_MB", "1g")).contains("CACHE_MB"));
       assert!(with(("WARM_LIST", "a/b")).contains("WARM_LIST"));
       assert!(with(("WARM_INDEXES", "a,b/c")).contains("WARM_INDEXES"));
+      assert!(with(("WRITE_STATUS", "true")).contains("WARM_LIST"));
       assert!(with(("MAX_IN_FLIGHT", "0")).contains("MAX_IN_FLIGHT"));
       assert!(with(("WARM_OBJECTS", "some")).contains("WARM_OBJECTS"));
       assert!(with(("LOG_REQUESTS", "yes")).contains("LOG_REQUESTS"));

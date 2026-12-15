@@ -2,10 +2,13 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
 
 use quarry::clock::{Clock, SystemClock};
 use quarry::engine::{Engine, EngineOptions};
 use quarry::errors::QuarryError;
+use quarry::ids::ksuid::{generate_ksuid, SystemRandom};
+use quarry::servers::status::{remove_dead_servers, DiskUse, ServerStatus, StatusWriter, STATUS_FORMAT};
 use quarry::servers::warm_list::{find_newest_version, get_warm_list, WarmList};
 use quarry::storage::blob_store::{BlobStore, ListOptions};
 use quarry::storage::disk_cache::DiskCache;
@@ -25,6 +28,10 @@ const STORE_RETRY: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// How often the server looks whether the copies of the start list are done.
 const START_POLL: std::time::Duration = std::time::Duration::from_millis(100);
+
+/// A status that changed is written after this part of the interval.
+const STATUS_CHANGES: u32 = 6;
+const MAX_STATUS_POLL: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// Run work in the background, and start it again if it panics: without the keeper, the
 /// server would answer from ever older epochs and look healthy.
@@ -70,6 +77,11 @@ pub struct App {
    durable: Arc<dyn BlobStore>,
    warm_list: Mutex<FollowedList>,
    updating_list: tokio::sync::Mutex<()>,
+
+   /// A name that no other process has.
+   server: String,
+   status_writer: tokio::sync::Mutex<StatusWriter>,
+   started_at_millis: i64,
    replica: Arc<ReplicaStore>,
    disk_cache: Arc<DiskCache>,
    started_at: Instant,
@@ -92,6 +104,10 @@ impl App {
       }));
       let keeper = Arc::new(Keeper::new(engine.clone(), stores.replica.clone(), config.warm_objects, config.replica_min_queries));
 
+      let server = generate_ksuid(&SystemClock, &SystemRandom).map(|id| id.to_string()).unwrap_or_default();
+
+      let status_writer = StatusWriter::new(config.warm_list.as_deref().unwrap_or_default(), &server);
+
       // With a warm list, the server must read that first.
       if config.warm_list.is_none() {
          keeper.start_with(list_warm_indexes(&config));
@@ -106,6 +122,9 @@ impl App {
          durable: stores.durable,
          warm_list: Mutex::default(),
          updating_list: tokio::sync::Mutex::default(),
+         status_writer: tokio::sync::Mutex::new(status_writer),
+         server,
+         started_at_millis: SystemClock.now(),
          replica: stores.replica,
          disk_cache: stores.disk_cache,
          started_at: Instant::now(),
@@ -128,6 +147,11 @@ impl App {
          let list = self.clone();
 
          keep_running("the warm list", move || list.clone().follow_warm_list());
+      }
+      if let Some(interval) = self.config.status_interval {
+         let status = self.clone();
+
+         keep_running("the server status", move || status.clone().write_status(interval));
       }
       keep_running("the metrics", move || metrics.clone().write_metrics());
    }
@@ -235,6 +259,87 @@ impl App {
             self.keeper.follow(&before.wanted, &before.wanted).await;
          }
          Err(err) => self.note_warm_list(before.version, &before.wanted, Some(err)),
+      }
+   }
+
+   fn make_status(&self) -> ServerStatus {
+      let followed = self.lock_warm_list().clone();
+      let replica = self.replica.get_stats();
+      let (indexes, is_whole) = self.keeper.get_held(&followed.wanted);
+
+      ServerStatus {
+         format: STATUS_FORMAT,
+         server: self.server.clone(),
+         version: env!("CARGO_PKG_VERSION").to_string(),
+         list: self.config.warm_list.clone().unwrap_or_default(),
+         has_warm_list: is_whole && followed.version.is_some() && followed.error.is_none(),
+         warm_list: followed.version,
+         warm_list_error: followed.error,
+         started_at: self.started_at_millis,
+         disk: DiskUse { bytes: replica.ready_bytes, max_bytes: self.config.replica_bytes },
+         indexes,
+      }
+   }
+
+   /// Write the server's status when it changes, and at least every `interval`.
+   ///
+   /// A producer writes a warm list, and then counts the servers that have it. So that no
+   /// server slips past the count with the list before, a server first writes a status that
+   /// says that it does not have the list, and looks for a newer list after that and before
+   /// it says that it has it. Then either the producer finds the server, or the server finds
+   /// the new list.
+   async fn write_status(self: Arc<Self>, interval: Duration) {
+      let mut last: Option<(ServerStatus, Instant)> = None;
+
+      if let Err(err) = remove_dead_servers(self.durable.as_ref(), &SystemClock, &self.make_status().list).await {
+         eprintln!("cannot remove the status of old servers: {err}");
+      }
+
+      loop {
+         let mut status = self.make_status();
+         let had_warm_list = last.as_ref().map(|(last, _)| last.has_warm_list);
+
+         if status.has_warm_list && had_warm_list != Some(true) {
+            status.has_warm_list = match had_warm_list {
+               Some(_) => {
+                  self.update_warm_list().await;
+                  status = self.make_status();
+                  status.has_warm_list
+               }
+               None => false,
+            };
+         }
+
+         let age = last.as_ref().map(|(_, at)| at.elapsed());
+         let is_changed = last.as_ref().is_none_or(|(last, _)| *last != status);
+         let is_due = age.is_none_or(|age| age >= interval || (is_changed && age >= interval / STATUS_CHANGES));
+
+         if is_due {
+            let mut writer = self.status_writer.lock().await;
+
+            // Looked at under the lock, so that no write follows the removal at the end.
+            if self.is_closed() {
+               return;
+            }
+
+            match writer.write(self.durable.as_ref(), &status).await {
+               Ok(()) => last = Some((status, Instant::now())),
+               Err(err) => eprintln!("cannot write the server status: {err}"),
+            }
+         }
+
+         tokio::time::sleep((interval / STATUS_CHANGES).min(MAX_STATUS_POLL)).await;
+      }
+   }
+
+   /// Remove the server's status, when it stops.
+   pub async fn remove_status(&self) {
+      if self.config.status_interval.is_none() {
+         return;
+      }
+
+      if let Err(err) = self.status_writer.lock().await.remove(self.durable.as_ref()).await {
+         eprintln!("cannot remove the server status: {err}");
       }
    }
 

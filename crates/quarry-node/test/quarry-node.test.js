@@ -1,7 +1,7 @@
 'use strict';
 
 const assert = require('node:assert/strict'),
-      { mkdtemp, readFile, rm } = require('node:fs/promises'),
+      { mkdir, mkdtemp, readFile, rm, utimes, writeFile } = require('node:fs/promises'),
       os = require('node:os'),
       path = require('node:path'),
       { after, before, test } = require('node:test'),
@@ -271,6 +271,28 @@ test('writes a warm list for search servers, and reads it back', async () => {
    await assert.rejects(quarry.putWarmList('main', [ { index: INDEX }, { index: INDEX } ]), hasCode('InvalidRequest'));
    await assert.rejects(quarry.putWarmList('a/b', []), hasCode('InvalidRequest'));
    await assert.rejects(quarry.putWarmList('main', [ { name: INDEX } ]), hasCode('InvalidRequest'));
+});
+
+test('lists the search servers of a warm list, without those that are gone', async () => {
+   const folder = path.join(dataDirectory, 'durable/servers/status/main'),
+         makeStatus = (server) => {
+            return {
+               format: 1, server, version: '0.0.0', list: 'main', warmList: null, hasWarmList: false, warmListError: null, startedAt: 1,
+               disk: { bytes: 1, maxBytes: 2 }, indexes: { [INDEX]: { local: 1, served: null, newest: 2, copying: 2 } },
+            };
+         };
+
+   assert.deepEqual(await quarry.listServers('main'), []);
+
+   for (const server of [ 'alive', 'gone' ]) {
+      await mkdir(path.join(folder, server), { recursive: true });
+      await writeFile(path.join(folder, server, '000000000004.json'), JSON.stringify(makeStatus(server)));
+   }
+
+   const old = new Date(Date.now() - 600_000);
+
+   await utimes(path.join(folder, 'gone', '000000000004.json'), old, old);
+   assert.deepEqual(await quarry.listServers('main'), [ makeStatus('alive') ]);
 });
 
 test('copies the objects of an index to a local replica, at open and on request', async () => {

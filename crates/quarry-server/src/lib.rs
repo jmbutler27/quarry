@@ -53,6 +53,7 @@ pub async fn serve(app: Arc<App>, listener: TcpListener, stop: impl Future<Outpu
       () = give_up => eprintln!("stopped with requests still running"),
    }
 
+   app.remove_status().await;
    app.print_metrics();
    Ok(())
 }

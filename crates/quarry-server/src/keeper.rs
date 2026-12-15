@@ -6,7 +6,7 @@
 //! that index must then earn its copies again, from zero: with more busy indexes than disk,
 //! its old count would copy it back at once, and the server would do nothing but copy.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
@@ -15,6 +15,7 @@ use quarry::cache::index_heat::IndexHeat;
 use quarry::cache::warm_objects::WarmObjects;
 use quarry::engine::Engine;
 use quarry::errors::{QuarryError, Result};
+use quarry::servers::status::HeldIndex;
 use quarry::storage::replica_store::{CopyReason, ReplicaStore};
 use serde::Serialize;
 use tokio::sync::Notify;
@@ -119,6 +120,16 @@ impl From<&QuarryError> for RefreshError {
 struct State {
    kept: HashMap<String, Kept>,
    chosen: u64,
+
+   /// The indexes of the warm list that the server could not hold, and why.
+   refused: HashMap<String, Refusal>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Refusal {
+   Missing,
+   TooLarge,
+   Other,
 }
 
 impl State {
@@ -241,8 +252,22 @@ impl Keeper {
       for objects in [WarmObjects::All, WarmObjects::Vectors] {
          let indexes: Vec<String> = missing.iter().filter(|wanted| wanted.objects == objects).map(|wanted| wanted.index.clone()).collect();
 
-         for failure in self.warm(&indexes, Some(objects), true).await.1 {
+         let failures = self.warm(&indexes, Some(objects), true).await.1;
+         let mut state = self.lock();
+
+         for index in &indexes {
+            state.refused.remove(index);
+         }
+
+         for failure in failures {
+            let refusal = match failure.error {
+               QuarryError::NotFound(_) => Refusal::Missing,
+               QuarryError::InvalidRequest(_) => Refusal::TooLarge,
+               _ => Refusal::Other,
+            };
+
             eprintln!("cannot hold {} of the warm list: {}", failure.index, failure.error);
+            state.refused.insert(failure.index, refusal);
          }
       }
    }
@@ -661,6 +686,48 @@ impl Keeper {
 
          state.kept.get(index).is_none_or(|kept| kept.local.is_some() || kept.is_too_large || is_hopeless(kept))
       })
+   }
+
+   /// What the server has of each index that it keeps, and of each wanted one that it does not.
+   /// Also whether it holds every wanted one, but for those that it cannot hold.
+   pub fn get_held(&self, wanted: &[Wanted]) -> (BTreeMap<String, HeldIndex>, bool) {
+      let state = self.lock();
+      let mut held: BTreeMap<String, HeldIndex> = BTreeMap::new();
+
+      for (index, kept) in &state.kept {
+         let epochs = self.engine.get_served_epoch(index);
+
+         held.insert(
+            index.clone(),
+            HeldIndex {
+               local: kept.local,
+               served: epochs.map(|epochs| epochs.served),
+               newest: epochs.map(|epochs| epochs.newest).or(kept.local),
+               copying: kept.target.as_ref().map(|target| target.epoch),
+               is_too_large: kept.is_too_large,
+               is_missing: kept.error == Some(RefreshError::NotFound),
+            },
+         );
+      }
+
+      let mut is_whole = true;
+
+      for Wanted { index, objects } in wanted {
+         let failure = state.refused.get(index);
+         let one = held.entry(index.clone()).or_insert_with(|| HeldIndex {
+            is_missing: failure == Some(&Refusal::Missing),
+            is_too_large: failure == Some(&Refusal::TooLarge),
+            ..HeldIndex::default()
+         });
+         let has_objects = state.kept.get(index).is_some_and(|kept| kept.objects == *objects);
+
+         // An epoch that is local and still copied has new objects to come.
+         let is_held = has_objects && one.local.is_some() && one.copying != one.local;
+
+         is_whole &= is_held || one.is_missing || one.is_too_large;
+      }
+
+      (held, is_whole)
    }
 
    /// Each kept index, in name order.

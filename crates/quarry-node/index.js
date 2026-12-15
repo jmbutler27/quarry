@@ -154,6 +154,10 @@ class Quarry {
       return settle(this.#native.getWarmList(list));
    }
 
+   async listServers(list) {
+      return settle(this.#native.listServers(list));
+   }
+
    async setSettings(indexId, settings) {
       return settle(this.#native.setSettings(indexId, toJson(settings, 'settings')));
    }

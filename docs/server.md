@@ -6,7 +6,8 @@ indexes that its searches use on local disk, so most searches read no storage. I
 many more indexes than fit in memory, and more than fit on its disk.
 
 The server reads one bucket, which is [both tiers](run-modes.md#one-tier). It writes
-nothing to it, and runs no builds.
+nothing to it but its own [status](#the-server-status), when that is on, and runs no
+builds.
 
 **The server authenticates nobody.** Anyone who can reach it can search every index with
 any claims ([security](security.md)). Put it on a private network that only your own
@@ -147,6 +148,59 @@ without it.
 
 A [mirror](mirror.md) does not copy lists, so each region has its own.
 
+## The server status
+
+With `WRITE_STATUS`, each server tells in the bucket which epochs are on its disk. A
+producer can then see when a new index or epoch is on every server, and which server is
+behind.
+
+```text
+servers/status/{list}/{server}/{number}.json
+```
+
+`Producer::list_servers(list)`, and `listServers` of the Node.js binding, return the
+newest status of each server that follows the list, and leave out the servers that are
+gone.
+
+| Field | Meaning |
+| --- | --- |
+| `server` | A name that no other process has |
+| `warmList` | The version of the warm list that the server has read |
+| `hasWarmList` | Whether every index of the *newest* version is on the server's disk, but for those that are missing or too large. The server learns of a new version within `WARM_LIST_INTERVAL_S`, so compare `warmList` with the version that you wrote |
+| `warmListError` | Why the server could not read the newest version |
+| `indexes` | For each index: `local`, the epoch that is whole on the disk; `served`, the epoch that its searches read last; `newest`, the newest known; `copying`, the epoch that it copies now; and `isTooLarge` or `isMissing`, why it does not hold an index of the list |
+| `disk`, `version`, `startedAt` | The disk of the copies, the version of Quarry, and the start |
+
+**`hasWarmList` is not `/readyz`.** They answer different questions:
+
+| | Asks | Changes |
+| --- | --- | --- |
+| [`/readyz`](#start-and-stop) | Can the server take requests? | Stays 200 from the first time until the server stops |
+| `hasWarmList` | Does the disk have every index of the newest list? | Goes false when the list names a new index, and true when the server has it |
+
+A server without a new index still answers its searches, from storage. Never use
+`hasWarmList` for a load balancer: one new index would take every server out of service at
+the same time.
+
+**To see that an index is everywhere:**
+
+   1. Write the warm list that names the index. Keep the version that the call returns.
+   2. List the servers, until *each* of them has that version or a later one in
+      `warmList`, and a `local` epoch of the index. Count the servers whose `hasWarmList`
+      is false too.
+
+Keep that order. A server that starts writes a status first, then reads the list again,
+and only then says that it has the list. Thus either the producer finds the server, or the
+server finds the new list, and none slips past the count.
+
+   * **When:** a server writes when something changed, at most every 10 seconds, and at
+     least every `STATUS_INTERVAL_S`. It removes its object before, and its last one when
+     it stops. A server that has written nothing for 3 minutes is gone.
+   * **It is a report, not a lock.** A server can stop at any time. Garbage collection
+     does not look at it.
+   * **Permissions:** the role needs `s3:PutObject` and `s3:DeleteObject` on
+     `servers/status/*`, and nothing more. Without `WRITE_STATUS`, the server only reads.
+
 ## Start and stop
 
 `/readyz` answers 200 after these steps:
@@ -161,8 +215,10 @@ A [mirror](mirror.md) does not copy lists, so each region has its own.
 
 After `READY_WARM_TIMEOUT_S`, it does not wait for steps 2 and 3. Then the most wanted
 indexes can be the ones that are not local yet, so give it more time than the steps take.
-Use `/readyz` for a load balancer, and `/healthz` to decide whether to replace the
-process. `/healthz` reads no storage, so a storage fault does not replace every server.
+Then `/readyz` stays 200 until the server stops, whatever happens to storage, to a copy,
+or to the [warm list](#the-warm-list). Use `/readyz` for a load balancer, and `/healthz`
+to decide whether to replace the process. `/healthz` reads no storage, so a storage fault
+does not replace every server.
 
 **Health check settings.** Searches and health checks share threads, so a check can wait
 behind searches that read a slow disk. Give each check a timeout of 5 seconds, and act
@@ -211,6 +267,8 @@ the free disk.
 | `WARM_INDEXES` | None | Comma-separated indexes to copy at the start, most wanted first |
 | `WARM_LIST` | None | The name of the [warm list](#the-warm-list) to follow |
 | `WARM_LIST_INTERVAL_S` | 60 | How often the server looks for a new version of the list |
+| `WRITE_STATUS` | `false` | Writes the [server status](#the-server-status). Needs `WARM_LIST` |
+| `STATUS_INTERVAL_S` | 60 | How often the server writes its status when nothing changes, at most 60 |
 | `WARM_OBJECTS` | `all` | `all`, or `vectors` for only the small objects and the vector objects |
 | `MAX_SWITCH_DELAY_S` | 300 | The limit of copy, then switch, at most 900. 0 turns it off |
 | `READY_WARM_TIMEOUT_S` | 900 | How long `/readyz` waits for the start list ([start and stop](#start-and-stop)) |
@@ -220,8 +278,8 @@ the free disk.
 | `METRICS_NAMESPACE` | `Quarry` | The CloudWatch namespace of the metrics |
 | `LOG_REQUESTS` | `false` | Puts each request's body in the log, for debugging |
 
-The server's role needs `s3:GetObject` and `s3:ListBucket` on the bucket, and nothing
-else.
+The server's role needs `s3:GetObject` and `s3:ListBucket` on the bucket, and what
+[`WRITE_STATUS`](#the-server-status) needs, and nothing else.
 
 ### Memory
 

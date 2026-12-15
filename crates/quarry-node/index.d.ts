@@ -158,6 +158,46 @@ export interface WarmList {
    indexes: WarmIndex[];
 }
 
+/** What one search server tells of itself. Times are milliseconds since the Unix epoch. */
+export interface ServerStatus {
+   format: number;
+
+   /** A name that no other process has. */
+   server: string;
+
+   /** The version of Quarry. */
+   version: string;
+
+   /** The warm list that it follows, and the version of it that it has read. */
+   list: string;
+   warmList: string | null;
+
+   /**
+    * Whether every index of the newest version of the list is on its disk, but for those
+    * that are missing or too large. It can go false and true again. It does not tell whether
+    * the server takes requests, which `/readyz` does.
+    */
+   hasWarmList: boolean;
+
+   /** Why it could not read the newest version. */
+   warmListError: string | null;
+   startedAt: number;
+   disk: { bytes: number; maxBytes: number };
+   indexes: Record<string, HeldIndex>;
+}
+
+/** Epochs of an index on a server: whole on its disk, read by its searches, and newest known. */
+export interface HeldIndex {
+   local: number | null;
+   served: number | null;
+   newest: number | null;
+
+   /** The epoch that it copies now. */
+   copying?: number;
+   isTooLarge?: boolean;
+   isMissing?: boolean;
+}
+
 /** Where an index stands (docs/producers.md#index-status). */
 export interface IndexStatus {
    index: string;
@@ -283,6 +323,14 @@ export class Quarry {
 
    /** The newest version of a list, or null when there is none. */
    getWarmList(list: string): Promise<WarmList | null>;
+
+   /**
+    * What each search server that follows a warm list has on its disk, without the servers
+    * that are gone (docs/server.md#the-server-status). An index is on every server when each
+    * one, also those without `hasWarmList`, has a `warmList` that is the version that named
+    * the index or a later one, and has a `local` epoch of the index.
+    */
+   listServers(list: string): Promise<ServerStatus[]>;
 
    /** Commits a settings change alone. Resolves with the commit ID. */
    setSettings(indexId: string, settings: Record<string, number>): Promise<string>;

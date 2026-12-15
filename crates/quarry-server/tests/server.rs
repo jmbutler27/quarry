@@ -14,8 +14,9 @@ use quarry::engine::{Engine, EngineOptions};
 use quarry::errors::QuarryError;
 use quarry::producer::producer::Producer;
 use quarry::schema::index_schema::parse_index_schema;
+use quarry::servers::status::ServerStatus;
 use quarry::servers::warm_list::WarmIndex;
-use quarry::storage::blob_store::{BlobMetadata, BlobStore, ByteRange, ListOptions, ListResult};
+use quarry::storage::blob_store::{BlobMetadata, BlobStore, ByteRange, ListOptions, ListResult, PutResult};
 use quarry::storage::create_with_confirmation::create_with_confirmation;
 use quarry::testing::counting_blob_store::{CountingBlobStore, StoreOperation};
 use quarry::testing::latency_blob_store::LatencyBlobStore;
@@ -53,6 +54,9 @@ async fn commit(store: &Arc<dyn BlobStore>, index: &str, epoch: u64) {
 struct FaultyStore {
    inner: Arc<dyn BlobStore>,
    fault: std::sync::Mutex<Option<Fault>>,
+
+   /// Reads of keys that start with this wait until it is gone.
+   held: std::sync::Mutex<Option<String>>,
 }
 
 #[derive(Clone, Copy)]
@@ -64,6 +68,10 @@ enum Fault {
 #[async_trait::async_trait]
 impl BlobStore for FaultyStore {
    async fn get(&self, key: &str, range: Option<ByteRange>) -> Result<Bytes, QuarryError> {
+      while self.held.lock().unwrap().as_ref().is_some_and(|held| key.starts_with(held)) {
+         tokio::time::sleep(Duration::from_millis(5)).await;
+      }
+
       let fault = self.fault.lock().unwrap().filter(|_| key.contains("/log/"));
 
       match fault {
@@ -79,6 +87,14 @@ impl BlobStore for FaultyStore {
 
    async fn list(&self, prefix: &str, options: ListOptions) -> Result<ListResult, QuarryError> {
       self.inner.list(prefix, options).await
+   }
+
+   async fn put_if_absent(&self, key: &str, body: Bytes, crc64nvme: &str) -> Result<PutResult, QuarryError> {
+      self.inner.put_if_absent(key, body, crc64nvme).await
+   }
+
+   async fn delete(&self, key: &str) -> Result<(), QuarryError> {
+      self.inner.delete(key).await
    }
 }
 
@@ -139,7 +155,7 @@ impl Harness {
 
       config.replica_bytes = replica_bytes.unwrap_or(config.replica_bytes);
 
-      let faults = Arc::new(FaultyStore { inner: store.clone(), fault: std::sync::Mutex::new(None) });
+      let faults = Arc::new(FaultyStore { inner: store.clone(), fault: Default::default(), held: Default::default() });
       let calls = Arc::new(CountingBlobStore::new(Arc::new(LatencyBlobStore::new(faults.clone(), delay_millis))));
 
       std::fs::create_dir_all(&folder).unwrap();
@@ -572,6 +588,109 @@ async fn starts_with_its_own_list_when_there_is_no_warm_list_or_a_bad_one() {
       harness.app.update_warm_list().await;
       harness.wait_for_local("b", 1).await;
    }
+}
+
+/// Wait until the one server of a list has a status that `is_wanted` takes.
+async fn wait_for_status(harness: &Harness, is_wanted: impl Fn(&ServerStatus) -> bool) -> ServerStatus {
+   let producer = Producer::new(harness.store.clone());
+
+   for _ in 0..1000 {
+      if let Some(status) = producer.list_servers("main").await.unwrap().into_iter().next().filter(&is_wanted) {
+         return status;
+      }
+      tokio::time::sleep(Duration::from_millis(10)).await;
+   }
+   panic!("the status never came: {:?}", producer.list_servers("main").await.unwrap());
+}
+
+const WITH_STATUS: &[(&str, &str)] =
+   &[("WARM_LIST", "main"), ("WRITE_STATUS", "true"), ("STATUS_INTERVAL_S", "1"), ("WARM_LIST_INTERVAL_S", "1")];
+
+#[tokio::test]
+async fn a_ready_server_stays_ready_while_it_lacks_a_new_index_and_its_status_says_so() {
+   let harness = Harness::new(&["a", "b"], WITH_STATUS).await;
+   let producer = Producer::new(harness.store.clone());
+   let is_ready = || async { harness.send("/readyz", &[], None).await.status == StatusCode::OK };
+   let first = producer.put_warm_list("main", &name_warm(&["a"])).await.unwrap();
+
+   harness.start_and_wait_until_ready().await;
+
+   let whole = wait_for_status(&harness, |status| status.has_warm_list).await;
+
+   assert_eq!((whole.warm_list.as_ref(), whole.indexes["a"].local), (Some(&first), Some(1)));
+
+   // The copy of the new index cannot end yet.
+   *harness.faults.held.lock().unwrap() = Some("indexes/b/segments/".to_string());
+
+   let second = producer.put_warm_list("main", &name_warm(&["a", "b"])).await.unwrap();
+   let lacking = wait_for_status(&harness, |status| status.warm_list.as_ref() == Some(&second)).await;
+
+   assert_eq!((lacking.has_warm_list, lacking.indexes["b"].local), (false, None), "{lacking:?}");
+   assert!(is_ready().await, "a load balancer must not take the server out for this");
+   *harness.faults.held.lock().unwrap() = None;
+   wait_for_status(&harness, |status| status.has_warm_list && status.indexes["b"].local == Some(1)).await;
+
+   // Nor for a list that is not valid, nor for storage that fails.
+   let key = format!("servers/warm/main/{}.json", "9".repeat(27));
+
+   create_with_confirmation(harness.store.as_ref(), &key, Bytes::from("{")).await.unwrap();
+
+   let faulty = wait_for_status(&harness, |status| status.warm_list_error.is_some()).await;
+
+   assert_eq!((faulty.has_warm_list, faulty.warm_list.as_ref()), (false, Some(&second)));
+   assert!(is_ready().await);
+   harness.set_fault(Some(Fault::Fail));
+   tokio::time::sleep(Duration::from_millis(1500)).await;
+   assert!(is_ready().await);
+}
+
+#[tokio::test]
+async fn a_server_never_says_first_that_it_has_the_list() {
+   // The regular look at the list comes too late, so one that is found here is the extra one.
+   let variables = [("WARM_LIST", "main"), ("WRITE_STATUS", "true"), ("STATUS_INTERVAL_S", "1"), ("WARM_LIST_INTERVAL_S", "60")];
+   let harness = Harness::new(&["a"], &variables).await;
+   let producer = Producer::new(harness.store.clone());
+
+   producer.put_warm_list("main", &name_warm(&["a", "none"])).await.unwrap();
+   harness.start_and_wait_until_ready().await;
+
+   // An index that does not exist does not hold the server back, and the status shows it.
+   let status = wait_for_status(&harness, |status| status.has_warm_list).await;
+
+   assert!(status.indexes["none"].is_missing);
+
+   let calls = harness.calls.calls();
+   let find = |operation: StoreOperation, prefix: &str| -> Vec<usize> {
+      calls.iter().enumerate().filter(|(_, call)| call.operation == operation && call.key.starts_with(prefix)).map(|(at, _)| at).collect()
+   };
+   let writes = find(StoreOperation::PutIfAbsent, "servers/status/main/");
+   let lists = find(StoreOperation::List, "servers/warm/main/");
+
+   // A producer that wrote a new list before this look at the list finds the status that
+   // the server wrote first.
+   let (first, last) = (writes[0], writes[writes.len() - 1]);
+
+   assert!(lists.iter().any(|at| first < *at && *at < last), "writes at {writes:?}, and lists at {lists:?}");
+}
+
+#[tokio::test]
+async fn a_server_that_stops_removes_its_status() {
+   let harness = Harness::new(&["a"], WITH_STATUS).await;
+   let producer = Producer::new(harness.store.clone());
+   let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+   let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+
+   producer.put_warm_list("main", &name_warm(&["a"])).await.unwrap();
+
+   let server = tokio::spawn(serve(harness.app.clone(), listener, async move {
+      let _ = stopped.await;
+   }));
+
+   wait_for_status(&harness, |status| status.has_warm_list).await;
+   stop.send(()).unwrap();
+   server.await.unwrap().unwrap();
+   tokio::time::sleep(Duration::from_millis(400)).await;
+   assert_eq!(producer.list_servers("main").await.unwrap(), []);
 }
 
 #[tokio::test]
