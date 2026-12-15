@@ -34,6 +34,7 @@ use crate::cache::index_heat::IndexHeat;
 use crate::errors::{QuarryError, Result};
 use crate::metrics::read_context::record_local_read;
 use crate::storage::blob_store::{BlobMetadata, BlobStore, ByteRange, ListOptions, ListResult, PutResult};
+use crate::storage::local_reads::LocalReads;
 
 fn to_error(err: std::io::Error) -> QuarryError {
    QuarryError::Other(format!("local replica: {err}"))
@@ -108,6 +109,9 @@ pub struct ReplicaOptions {
    pub eviction: Eviction,
    /// The most copies kept open between reads.
    pub max_open_copies: usize,
+   /// Reads of copies that may wait for the disk at once, for all searches together; 0 reads
+   /// on the thread of the search, one after another.
+   pub reads_in_flight: usize,
 }
 
 /// The vector objects of a segment, the signatures and row maps that every probe scans
@@ -131,6 +135,7 @@ impl ReplicaOptions {
          min_queries: DEFAULT_MIN_QUERIES,
          eviction: Eviction::default(),
          max_open_copies: DEFAULT_MAX_OPEN_COPIES,
+         reads_in_flight: 0,
       }
    }
 }
@@ -375,6 +380,7 @@ struct Shared {
 
    /// Tells the copier of new work while it waits for copies that run.
    has_work: Notify,
+   local_reads: LocalReads,
 }
 
 /// What a replica holds, for reporting.
@@ -404,8 +410,11 @@ impl ReplicaStore {
 
       let state = State { queues: vec![VecDeque::new(); CopyReason::COUNT + options.suffixes.len()], ..State::default() };
       let network = Semaphore::new(options.streams * UNITS_PER_STREAM as usize);
+      let local_reads = LocalReads::new(options.reads_in_flight);
 
-      Ok(ReplicaStore { shared: Arc::new(Shared { inner, options, state: Mutex::new(state), network, has_work: Notify::new() }) })
+      Ok(ReplicaStore {
+         shared: Arc::new(Shared { inner, options, state: Mutex::new(state), network, has_work: Notify::new(), local_reads }),
+      })
    }
 
    /// Queue copies of these keys, with their sizes when known, in order, ahead of any a
@@ -993,13 +1002,19 @@ impl Shared {
 
    /// A read of a whole copy, or `None` when there is none, or it cannot be read. The store
    /// still has the object, so a fault of the local disk costs time and not the answer.
-   fn read_local(&self, key: &str, range: Option<ByteRange>) -> Option<Bytes> {
+   async fn read_local(&self, key: &str, range: Option<ByteRange>) -> Option<Bytes> {
       let (size, copy, open) = self.get_ready(key)?;
-      let read = match open {
-         Some(file) => read_copy(&file, size, range),
-         None => {
-            self.open_ready(key, copy).and_then(|file| file.map_or(Ok(None), |file| read_copy(&file, size, range).map(Some))).transpose()?
-         }
+      let opened = match open {
+         Some(file) => Ok(file),
+         None => self.open_ready(key, copy).transpose()?,
+      };
+      let (offset, length) = match range {
+         Some(range) => (range.offset.min(size), range.length.min(size.saturating_sub(range.offset))),
+         None => (0, size),
+      };
+      let read = match opened {
+         Ok(file) => self.local_reads.read(&file, offset, length).await.map_err(to_error),
+         Err(err) => Err(err),
       };
 
       read.inspect_err(|err| eprintln!("cannot read a local copy of {key}: {err}")).ok()
@@ -1038,18 +1053,6 @@ fn flush(file: &File, offset: u64, length: u64) -> std::io::Result<()> {
 #[cfg(not(target_os = "linux"))]
 fn flush(_: &File, _: u64, _: u64) -> std::io::Result<()> {
    Ok(())
-}
-
-/// Reads a range of an open copy. The file of a removed copy stays readable while open.
-fn read_copy(file: &File, size: u64, range: Option<ByteRange>) -> Result<Bytes> {
-   let (offset, length) = match range {
-      Some(range) => (range.offset.min(size), range.length.min(size.saturating_sub(range.offset))),
-      None => (0, size),
-   };
-   let mut buffer = vec![0u8; length as usize];
-
-   file.read_exact_at(&mut buffer, offset).map_err(to_error)?;
-   Ok(Bytes::from(buffer))
 }
 
 /// Run work on files, several at a time and in order, on threads that can wait for the disk.
@@ -1093,7 +1096,7 @@ fn read_through(path: &Path) -> std::io::Result<u64> {
 #[async_trait]
 impl BlobStore for ReplicaStore {
    async fn get(&self, key: &str, range: Option<ByteRange>) -> Result<Bytes> {
-      if let Some(bytes) = self.shared.read_local(key, range) {
+      if let Some(bytes) = self.shared.read_local(key, range).await {
          record_local_read(bytes.len() as u64);
          return Ok(bytes);
       }
@@ -1146,6 +1149,7 @@ mod tests {
          min_queries: 0.0,
          eviction: Eviction::default(),
          max_open_copies: DEFAULT_MAX_OPEN_COPIES,
+         reads_in_flight: 2,
       }
    }
 

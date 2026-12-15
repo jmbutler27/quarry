@@ -115,6 +115,13 @@ indexes can be the ones that are not local yet, so give it more time than the st
 Use `/readyz` for a load balancer, and `/healthz` to decide whether to replace the
 process. `/healthz` reads no storage, so a storage fault does not replace every server.
 
+**Health check settings.** Searches and health checks share threads, so a check can wait
+behind searches that read a slow disk. Give each check a timeout of 5 seconds, and act
+only after 3 failures in a row. Set `REPLICA_READS_IN_FLIGHT` to 32 when the disk is slow
+and the busy indexes do not fit in the page cache, because such reads then wait on other
+threads. With too many searches on a disk of 3,000 IOPS, the slowest check took 2.4 to 3.8
+seconds with 0 reads in flight, and 0.9 seconds with 32.
+
 On SIGTERM or SIGINT, the server does these steps:
 
    1. `/readyz` answers 503. Searches are still answered.
@@ -150,6 +157,7 @@ the free disk.
 | `DISK_CACHE_MB` | 1024 | The [disk cache](query.md#the-disk-cache), for indexes that are not local |
 | `REPLICA_STREAMS` | 32 | Full ranged reads (8 MiB) in flight for all copies together. Small objects count for less, so more of them are copied at once. The copies share `MAX_SOCKETS` with the searches that read storage |
 | `REPLICA_MIN_QUERIES` | 4 | Recent searches before an index is copied |
+| `REPLICA_READS_IN_FLIGHT` | 0 | Reads of local copies that may wait for the disk at once, for all searches together. 0 reads one after another on the search's own thread. A number above 0 is for indexes that are larger than the page cache, on a disk with a long latency: only the reads that the page cache cannot answer wait, on another thread (on Linux) |
 | `MAX_OPEN_COPIES` | 16384 | Copied files kept open. The server raises its limit of open files as far as it can, and lowers this number when it must |
 | `WARM_INDEXES` | None | Comma-separated indexes to copy at the start, most wanted first |
 | `WARM_OBJECTS` | `all` | `all`, or `vectors` for only the small objects and the vector objects |
@@ -173,6 +181,9 @@ Add these parts:
    * **Copies in progress:** at most 8 MiB for each of `REPLICA_STREAMS`, which is 0.25 GB
      with the default. A range counts until the disk has it, so a slow disk does not raise
      this.
+   * **Searches that wait for the disk,** with `REPLICA_READS_IN_FLIGHT` above 0: about
+     0.1 GB for each of `MAX_IN_FLIGHT`, with a large index. All of them collect their
+     data at the same time then, and not only as many as there are threads.
    * **The records of local copies:** an estimated 250 to 350 bytes for each object on
      local disk. An index is hundreds of objects, so a server with a thousand indexes
      needs about 0.3 GB for them. No other limit includes this.
@@ -197,6 +208,11 @@ container. Measure your own indexes.
 | 8 vCPU, 60 GB | 16384 | Graviton4 | 45 | 117 ms | 661 ms |
 | 4 vCPU, 30 GB | 8192 | Graviton4 | 15 | 297 to 319 ms | 1,550 ms |
 
+   * **Reads in flight.** The table is with `REPLICA_READS_IN_FLIGHT` at 0. With 32, in
+     the order of the rows, p50 was 120, 146, 64, 79, and 117 ms, and p99 was 559, 905,
+     295, 537, and 325 to 340 ms. 64 was not better. With 32, a disk of 10,000 IOPS also
+     kept up with 15 searches per second from an empty page cache, and 6,000 IOPS fell
+     behind.
    * **Processor.** Fargate chooses the generation, and the same container can get each of
      them. Use the slowest for the size. At 45 searches per second, 8 vCPUs of Graviton2
      fell behind, and so did 4 vCPUs of Graviton4 at 30.

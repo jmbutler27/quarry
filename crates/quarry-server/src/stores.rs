@@ -87,6 +87,7 @@ pub fn open_local(durable: Arc<dyn BlobStore>, config: &Config) -> std::result::
       heat: Some(heat.clone()),
       eviction: Eviction::LeastRecentlyQueried,
       max_open_copies,
+      reads_in_flight: config.replica_reads_in_flight,
       ..ReplicaOptions::new(config.local_directory.clone(), config.replica_bytes)
    };
    let replica = Arc::new(ReplicaStore::new(disk_cache.clone(), replica_options).map_err(|err| err.to_string())?);
