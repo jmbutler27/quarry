@@ -27,12 +27,15 @@ rustls = { version = "0.23", default-features = false, features = [ "ring", "std
 serde = { version = "1", features = [ "derive" ] }
 serde_json = { version = "1", features = [ "preserve_order", "float_roundtrip" ] }
 tokio = { version = "1", features = [ "macros", "net", "rt-multi-thread", "signal", "sync", "time" ] }
+tower-http = { version = "0.7.1", default-features = false, features = [ "compression-gzip", "compression-zstd" ] }
 
 [target.'cfg(not(target_env = "msvc"))'.dependencies]
 tikv-jemallocator = "0.8.0"
 
 [dev-dependencies]
+flate2 = { version = "1.1", default-features = false, features = [ "zlib-rs" ] }
 getrandom = "0.4.3"
 http-body-util = "0.1"
 tokio = { version = "1", features = [ "full", "test-util" ] }
 tower = { version = "0.5.3", features = [ "util" ] }
+zstd = { version = "0.14", default-features = false }

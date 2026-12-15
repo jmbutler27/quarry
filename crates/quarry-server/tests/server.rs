@@ -272,6 +272,45 @@ async fn keeps_a_callers_request_id_only_when_it_is_plain() {
 }
 
 #[tokio::test]
+async fn compresses_large_bodies_as_the_caller_accepts_them() {
+   let indexes = ["a", "b", "c", "d", "e", "f", "g", "h"];
+   let harness = Harness::new(&indexes, &[("WARM_INDEXES", "a,b,c,d,e,f,g,h")]).await;
+   let get_raw = async |path: &str, accepted: &str| {
+      let request = Request::builder().uri(path).header("accept-encoding", accepted).body(Body::empty()).unwrap();
+      let response = api::make_router(harness.app.clone()).oneshot(request).await.unwrap();
+      let encoding = response.headers().get("content-encoding").map(|value| value.to_str().unwrap().to_string());
+
+      (encoding, response.into_body().collect().await.unwrap().to_bytes())
+   };
+
+   for (accepted, encoding) in [
+      ("gzip, deflate, br, zstd", Some("zstd")),
+      ("gzip, br", Some("gzip")),
+      ("zstd;q=0.5, gzip", Some("gzip")),
+      ("zstd;q=0", None),
+      ("br", None),
+      ("identity", None),
+   ] {
+      let (found, body) = get_raw("/v1/stats", accepted).await;
+      let json = match found.as_deref() {
+         Some("zstd") => zstd::decode_all(&body[..]).unwrap(),
+         Some("gzip") => {
+            let mut json = Vec::new();
+
+            std::io::Read::read_to_end(&mut flate2::read::GzDecoder::new(&body[..]), &mut json).unwrap();
+            json
+         }
+         _ => body.to_vec(),
+      };
+
+      assert_eq!(found.as_deref(), encoding, "{accepted}");
+      assert_eq!(serde_json::from_slice::<Value>(&json).unwrap()["indexes"].as_array().unwrap().len(), indexes.len());
+   }
+
+   assert_eq!(get_raw("/healthz", "zstd").await.0, None, "a small body costs more to compress than to send");
+}
+
+#[tokio::test]
 async fn a_deadline_ends_a_search_and_frees_its_place() {
    let harness = Harness::with_delay(&["test"], &[("MAX_IN_FLIGHT", "1"), ("MAX_QUEUED", "0")], 50).await;
    let query = json!({ "tokens": { "exact": [ "harbor" ] } }).to_string();

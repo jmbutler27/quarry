@@ -29,7 +29,9 @@ Every body is JSON. `{index}` is an index ID.
 The path names the index. A search request can leave out `index`. When the request has
 one, it must be the index of the path.
 
-The server adds nothing to a response's body. These headers hold what the server knows:
+The server adds nothing to a response's body. It compresses a body of 1 KB or more as the
+`Accept-Encoding` of the request allows, with zstd or else with gzip. These headers hold
+what the server knows:
 
 | Header | Direction | Meaning |
 | --- | --- | --- |

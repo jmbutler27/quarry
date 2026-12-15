@@ -26,6 +26,8 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tokio::time::Instant;
+use tower_http::compression::predicate::SizeAbove;
+use tower_http::compression::CompressionLayer;
 
 use crate::app::App;
 use crate::errors::ApiError;
@@ -40,6 +42,9 @@ const SERVER_TIMING: HeaderName = HeaderName::from_static("server-timing");
 /// The longest request ID that the server takes from a caller into its log.
 const MAX_REQUEST_ID: usize = 128;
 
+/// The smallest body to compress. A smaller one fits in one packet anyway.
+const MIN_COMPRESSED_BYTES: u64 = 1024;
+
 type RequestBody = Result<Bytes, BytesRejection>;
 
 pub fn make_router(app: Arc<App>) -> Router {
@@ -53,6 +58,7 @@ pub fn make_router(app: Arc<App>) -> Router {
       .route("/readyz", get(ready))
       .fallback(|| async { ApiError { status: StatusCode::NOT_FOUND, ..ApiError::invalid("no such route") } })
       .layer(DefaultBodyLimit::max(app.config.max_body_bytes))
+      .layer(CompressionLayer::new().compress_when(SizeAbove::new(MIN_COMPRESSED_BYTES)))
       .with_state(app)
 }
 
