@@ -50,6 +50,26 @@ pub struct LruCache<V> {
    state: Mutex<State<V>>,
 }
 
+/// Ends a load's entry in `pending` when a caller of it is done, also when its future is
+/// dropped before that, such as at a deadline. Callers that still wait keep the cell.
+struct Pending<'a, V> {
+   cache: &'a LruCache<V>,
+   key: &'a str,
+   cell: &'a Arc<OnceCell<V>>,
+}
+
+impl<V> Drop for Pending<'_, V> {
+   fn drop(&mut self) {
+      let mut state = self.cache.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+      let is_ours = state.pending.get(self.key).is_some_and(|pending| Arc::ptr_eq(pending, self.cell));
+
+      // One count is the map's and one is this caller's; more are callers that still wait.
+      if is_ours && (self.cell.initialized() || Arc::strong_count(self.cell) <= 2) {
+         state.pending.remove(self.key);
+      }
+   }
+}
+
 impl<V: Clone> LruCache<V> {
    /// `capacity` is the most total size to hold, in the same unit as entry sizes.
    pub fn new(capacity: u64) -> LruCache<V> {
@@ -143,7 +163,9 @@ impl<V: Clone> LruCache<V> {
          }
       };
 
-      let result = cell
+      let _pending = Pending { cache: self, key, cell: &cell };
+
+      cell
          .get_or_try_init(|| async {
             let (value, size) = load().await?;
 
@@ -151,16 +173,7 @@ impl<V: Clone> LruCache<V> {
             Ok(value)
          })
          .await
-         .cloned();
-
-      let mut state = self.lock();
-      let is_ours = state.pending.get(key).is_some_and(|pending| Arc::ptr_eq(pending, &cell));
-
-      if is_ours {
-         state.pending.remove(key);
-      }
-
-      result
+         .cloned()
    }
 
    /// Drop the least recently used entries until the cache is at most 90% full, so
@@ -218,6 +231,22 @@ mod tests {
       cache.set("yes", 2, 1);
       assert_eq!(cache.get("no"), None);
       assert_eq!(cache.get("yes"), Some(2));
+   }
+
+   #[tokio::test]
+   async fn a_dropped_load_leaves_nothing_and_a_waiting_caller_loads() {
+      let cache: LruCache<u32> = LruCache::new(100);
+      let never = || std::future::pending::<Result<(u32, u64)>>();
+
+      assert!(tokio::time::timeout(std::time::Duration::from_millis(1), cache.get_or_load("k", never)).await.is_err());
+      assert!(cache.lock().pending.is_empty());
+
+      let first = tokio::time::timeout(std::time::Duration::from_millis(5), cache.get_or_load("k", never));
+      let (first, second) = tokio::join!(first, cache.get_or_load("k", || async { Ok((7, 1)) }));
+
+      assert!(first.is_err());
+      assert_eq!(second.unwrap(), 7);
+      assert!(cache.lock().pending.is_empty());
    }
 
    #[tokio::test]
