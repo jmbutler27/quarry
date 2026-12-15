@@ -1,7 +1,7 @@
 'use strict';
 
 const assert = require('node:assert/strict'),
-      { mkdtemp, rm } = require('node:fs/promises'),
+      { mkdtemp, readFile, rm } = require('node:fs/promises'),
       os = require('node:os'),
       path = require('node:path'),
       { after, before, test } = require('node:test'),
@@ -192,6 +192,44 @@ test('commits changes to the index, and maintains it', async () => {
 
    assert.equal(collection.indexId, INDEX);
    assert.equal(collection.mode, 'local');
+});
+
+test('tells where an index stands, and what was rejected', async () => {
+   const missing = await quarry.indexStatus('standing');
+
+   assert.deepEqual([ missing.state, missing.epoch, missing.pending ], [ 'missing', null, { transactions: 0, oldest: null } ]);
+
+   const replace = await quarry.beginReplace('standing', { schema: SCHEMA });
+
+   await replace.upsert(makeDocument('one', 'Harbor', [ 'news' ]));
+   await replace.commit();
+   await quarry.build('standing');
+
+   const { epoch } = await quarry.indexStatus('standing'),
+         broken = await quarry.begin('standing');
+
+   await broken.upsert(makeDocument('two', 'Ferry', [ 'news' ]));
+
+   const commit = await broken.commit();
+
+   assert.deepEqual((await quarry.indexStatus('standing')).pending, { transactions: 1, oldest: commit });
+
+   // The transaction's part is lost, so it cannot apply.
+   const changes = path.join(dataDirectory, 'durable/changes/standing'),
+         { begin } = JSON.parse(await readFile(path.join(changes, `commits/${commit}.json`), 'utf-8'));
+
+   await rm(path.join(changes, 'parts', begin), { recursive: true });
+   await quarry.build('standing');
+
+   const status = await quarry.indexStatus('standing', { rejectedAfter: epoch });
+
+   assert.equal(status.state, 'live');
+   assert.equal(status.epoch, epoch + 1);
+   assert.ok(status.appliedThrough >= commit, 'two commits of one second can be in either order');
+   assert.equal(status.isRejectedComplete, true);
+   assert.deepEqual(status.rejected.map((one) => { return [ one.commit, one.epoch, one.reason ]; }), [ [ commit, epoch + 1, 'part is missing' ] ]);
+   assert.deepEqual((await quarry.indexStatus('standing', { rejectedAfter: status.epoch })).rejected, []);
+   await assert.rejects(quarry.indexStatus('standing', { rejectedAfter: -1 }), hasCode('InvalidArg'));
 });
 
 test('copies the objects of an index to a local replica, at open and on request', async () => {

@@ -138,6 +138,10 @@ class Quarry {
       return settle(this.#native.status(indexId, commitId));
    }
 
+   async indexStatus(indexId, options) {
+      return settle(this.#native.indexStatus(indexId, toOptionalJson(options, 'options')));
+   }
+
    async setSettings(indexId, settings) {
       return settle(this.#native.setSettings(indexId, toJson(settings, 'settings')));
    }

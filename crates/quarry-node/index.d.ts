@@ -147,6 +147,45 @@ export type TransactionStatus =
    { state: 'applied'; epoch: number } |
    { state: 'rejected'; report: QuarantineReport };
 
+/** Where an index stands (docs/producers.md#index-status). */
+export interface IndexStatus {
+   index: string;
+   state: 'missing' | 'live';
+
+   /** The newest epoch, and when it was committed, in ISO form; null without one. */
+   epoch: number | null;
+   committedAt: string | null;
+
+   /**
+    * Every transaction whose commit ID is at or before this one is applied or rejected.
+    * Commit IDs compare as strings.
+    */
+   appliedThrough: string | null;
+
+   /** Committed transactions that no epoch has handled, and the commit ID of the first. */
+   pending: { transactions: number; oldest: string | null };
+
+   /** What the epochs after `rejectedAfter` rejected, oldest first. */
+   rejected: RejectedTransaction[];
+
+   /**
+    * Whether `rejected` has all of them. False when the list does not reach back that far;
+    * then `status` of a commit, or the quarantine reports, tell.
+    */
+   isRejectedComplete: boolean;
+}
+
+export interface RejectedTransaction {
+   commit: string;
+   epoch: number;
+   reason: string;
+   file: string;
+   line: number | null;
+
+   /** Milliseconds since the Unix epoch. */
+   rejectedAt: number;
+}
+
 /** Why a builder rejected a whole transaction. */
 export interface QuarantineReport {
    commit: string;
@@ -208,6 +247,13 @@ export class Quarry {
 
    /** What became of a committed transaction. */
    status(indexId: string, commitId: string): Promise<TransactionStatus>;
+
+   /**
+    * Where an index stands: its newest epoch, how far transactions are applied, and which
+    * ones were rejected in the epochs after `rejectedAfter`. Pass the `epoch` of the last
+    * call there, to see each rejection once. An index that does not exist is `missing`.
+    */
+   indexStatus(indexId: string, options?: { rejectedAfter?: number }): Promise<IndexStatus>;
 
    /** Commits a settings change alone. Resolves with the commit ID. */
    setSettings(indexId: string, settings: Record<string, number>): Promise<string>;

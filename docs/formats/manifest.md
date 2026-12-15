@@ -315,7 +315,8 @@ the manifest's size does not depend on write traffic.
    "futureDated": [],                                // future-dated commit records, in the window
    "lastRebuild": "2Ia7Lk3oK0yJ6m1VnQx8pT5sRbE",     // the replace this epoch's base descends from
    "rebuildFloor": "2Ia7Lk3oK0yJ6m1VnQx8pT5sRbE",    // replaces at or below this are never applied
-   "settingsThrough": "2Ib1Zp6vN3dC7f1WyKs4gX6tMbG"  // last commit record whose settings were applied
+   "settingsThrough": "2Ib1Zp6vN3dC7f1WyKs4gX6tMbG", // last commit record whose settings were applied
+   "rejections": { "from": 1, "list": [] }            // rejected transactions, by epoch
 }
 ```
 
@@ -327,6 +328,7 @@ the manifest's size does not depend on write traffic.
 | `lastRebuild` | The commit ID of the replace this epoch's base descends from |
 | `rebuildFloor` | A replace whose commit ID is at or below this is never applied; a replay that reaches one rejects it with reason `rolled back`. Optional, defaulting to `lastRebuild`. Raised by a rollback |
 | `settingsThrough` | The last commit record whose settings were applied. A transaction's settings apply only when its commit record's name sorts after this |
+| `rejections` | The transactions that were rejected ([index status](../producers.md#index-status)): `list`, by ascending epoch, each with the keys of its [quarantine report](../producers.md#quarantine) but `builder`, and `rejectedAt`, in milliseconds since the Unix epoch; and `from`, the first epoch since which `list` has every rejection. Optional. An epoch whose parent has none starts a new list with `from` as its own number |
 | `dropped` | **Planned, not built:** this field. The state object has no `dropped` today; a [build record](../observability.md#build-records)'s `droppedSurvivors` lists these IDs. As designed, only in a `rebuild` epoch's state object, and only when the replace changed the schema and some survivors did not validate against it: their document IDs, in ascending UTF-8 byte order. Optional, empty when omitted; never carried to a later state object ([the builder loop](../builder.md#the-builder-loop), step 5) |
 
 Every kind of epoch except a merge writes a new state object. A merge names the state

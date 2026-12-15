@@ -56,7 +56,7 @@ use crate::build::rebuild_job::{
 use crate::build::settings::{apply_settings_change, get_effective_settings, get_stored_settings, IndexSettings, DEFAULT_SETTINGS};
 use crate::build::state::{
    advance_state, get_listing_start_after, get_window_start, is_future_dated, is_in_window, parse_state, serialize_state, HandledCommits,
-   StateObject,
+   RejectionList, StateObject,
 };
 use crate::clock::{Clock, SystemClock};
 use crate::errors::{QuarryError, Result};
@@ -79,6 +79,8 @@ pub use crate::build::quarantine::Rejection;
 
 /// Default bound on one base segment's units (docs/builder.md#bounded-memory).
 pub const DEFAULT_MAX_SEGMENT_UNITS: usize = 500_000;
+
+const DAY_MILLIS: f64 = 24.0 * 3_600_000.0;
 pub const DEFAULT_REBUILD_BUDGET_MILLIS: i64 = 600_000;
 
 /// How often a merge-capable host polls while it waits out a delta's claim.
@@ -1505,8 +1507,12 @@ impl Builder {
       let state_key = match (&content.state, snapshot) {
          (Some(state), _) => {
             let key = format!("state/{}.json", generate_ksuid(self.clock.as_ref(), self.random.as_ref())?);
+            let keep_millis = (content.settings.change_retention_days * DAY_MILLIS) as i64;
+            let listed = snapshot.map_or(Some(RejectionList { from: 1, list: Vec::new() }), |snapshot| snapshot.state.rejections.clone());
+            let rejections = RejectionList::advance(listed.as_ref(), epoch, &content.rejections, self.clock.now(), keep_millis);
+            let state = StateObject { rejections: Some(rejections), ..state.clone() };
 
-            files.insert(key.clone(), Bytes::from(serialize_state(state)));
+            files.insert(key.clone(), Bytes::from(serialize_state(&state)));
             key
          }
          (None, Some(snapshot)) => snapshot.manifest.state.clone(),
@@ -1696,7 +1702,7 @@ mod tests {
    use crate::formats::permissions::Audience;
    use crate::ids::ksuid::Ksuid;
    use crate::producer::format::{Document, FieldValue};
-   use crate::producer::producer::{Producer, Status};
+   use crate::producer::producer::{IndexState, IndexStatus, PendingTransactions, Producer, Status};
    use crate::testing::counting_blob_store::{CountingBlobStore, StoreOperation};
    use crate::testing::fixed_clock::FixedClock;
    use crate::testing::memory_blob_store::MemoryBlobStore;
@@ -1910,6 +1916,124 @@ mod tests {
       assert_eq!(report.reason, "part is missing");
       assert!(report.file.ends_with("00001.jsonl"));
       assert_eq!(report.epoch, 2);
+   }
+
+   #[tokio::test]
+   async fn the_index_status_tells_how_far_and_what_was_rejected() {
+      let harness = Harness::new();
+      let status = |after: Option<u64>| {
+         let producer = harness.producer.clone();
+
+         async move { producer.index_status("news", after).await.unwrap() }
+      };
+      let write_broken = || async {
+         let broken = harness.write(&[("b", "c-1")], &[]).await;
+         let record =
+            parse_commit_record(&harness.durable.get(&format!("changes/news/commits/{broken}.json"), None).await.unwrap()).unwrap();
+
+         harness.durable.delete(&format!("changes/news/parts/{}/00001.jsonl", record.begin)).await.unwrap();
+         harness.clock.advance(1_000);
+         broken.to_string()
+      };
+      let missing = status(None).await;
+
+      assert_eq!((missing.state, missing.epoch, missing.pending.transactions), (IndexState::Missing, None, 0));
+
+      let replace = harness.replace().await.to_string();
+      let waiting = status(None).await;
+
+      assert_eq!((waiting.state, waiting.pending.oldest.as_ref()), (IndexState::Missing, Some(&replace)));
+      harness.build("build-a").await;
+      harness.clock.advance(1_000);
+
+      let first = write_broken().await;
+      let behind = status(None).await;
+
+      assert_eq!((behind.epoch, behind.applied_through.as_ref(), behind.pending.transactions), (Some(1), Some(&replace), 1));
+      harness.build("build-a").await;
+
+      let second = write_broken().await;
+
+      harness.build("build-a").await;
+
+      let all = status(None).await;
+      let listed = |status: &IndexStatus| status.rejected.iter().map(|one| (one.commit.clone(), one.epoch)).collect::<Vec<_>>();
+
+      assert_eq!((all.state, all.epoch, all.applied_through.as_ref()), (IndexState::Live, Some(3), Some(&second)));
+      assert_eq!(listed(&all), [(first.clone(), 2), (second.clone(), 3)]);
+      assert_eq!((all.rejected[0].reason.as_str(), all.is_rejected_complete), ("part is missing", true));
+      assert_eq!(listed(&status(Some(2)).await), [(second.clone(), 3)]);
+      assert_eq!(listed(&status(Some(3)).await), []);
+
+      // A merge keeps the list, and so does an epoch that rejects nothing.
+      harness.write(&[("c", "c-1")], &[]).await;
+      harness.build("build-a").await;
+      assert_eq!(listed(&status(Some(2)).await), [(second, 3)]);
+   }
+
+   #[tokio::test]
+   async fn a_late_commit_record_holds_back_how_far_transactions_are_applied() {
+      let harness = Harness::new();
+
+      harness.replace().await;
+      harness.build("build-a").await;
+
+      // A producer names its commit record, and stalls while another commits after it.
+      harness.clock.advance(1_000);
+
+      let late = harness.write(&[("b", "c-1")], &[]).await.to_string();
+      let key = format!("changes/news/commits/{late}.json");
+      let record = harness.durable.get(&key, None).await.unwrap();
+
+      harness.durable.delete(&key).await.unwrap();
+      harness.clock.advance(2_000);
+
+      let next = harness.write(&[("c", "c-1")], &[]).await.to_string();
+
+      harness.build("build-a").await;
+      assert_eq!(harness.producer.index_status("news", None).await.unwrap().applied_through, Some(next.clone()));
+
+      create_with_confirmation(harness.durable.as_ref(), &key, record).await.unwrap();
+
+      let status = harness.producer.index_status("news", None).await.unwrap();
+
+      assert!(status.applied_through.as_ref().unwrap() < &late, "{status:?}");
+      assert_eq!(status.pending, PendingTransactions { transactions: 1, oldest: Some(late) });
+      harness.build("build-a").await;
+      assert_eq!(harness.producer.index_status("news", None).await.unwrap().applied_through, Some(next));
+   }
+
+   #[tokio::test]
+   async fn the_rejections_of_a_builder_that_lists_none_are_not_called_complete() {
+      let harness = Harness::new();
+
+      harness.replace().await;
+      harness.build("build-a").await;
+      harness.clock.advance(1_000);
+
+      // An epoch of a builder that does not know the list drops it.
+      let newest = harness.newest().await;
+      let state = StateObject { rejections: None, ..newest.state.clone() };
+      let mut manifest = newest.raw.clone();
+
+      manifest.insert("epoch".into(), json!(2));
+      manifest.insert("parentEpoch".into(), json!(1));
+      manifest.insert("state".into(), json!("state/old.json"));
+
+      for (key, body) in [("state/old.json", serialize_state(&state)), (&get_log_key(2), serde_json::to_vec(&manifest).unwrap())] {
+         create_with_confirmation(harness.durable.as_ref(), &format!("indexes/news/{key}"), Bytes::from(body)).await.unwrap();
+      }
+
+      let is_complete = |after: u64| {
+         let producer = harness.producer.clone();
+
+         async move { producer.index_status("news", Some(after)).await.unwrap().is_rejected_complete }
+      };
+
+      assert_eq!((is_complete(1).await, is_complete(2).await), (false, true));
+      harness.write(&[("b", "c-1")], &[]).await;
+      harness.build("build-a").await;
+      assert_eq!((is_complete(1).await, is_complete(2).await), (false, true), "the new list starts at epoch 3");
    }
 
    #[tokio::test]

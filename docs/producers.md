@@ -221,6 +221,32 @@ begin time, as every other transaction.
 | `Applied { epoch }` | Built into that epoch. Query workers see it within the index's `refreshSeconds`. **Planned, not built:** a `dropped` list of the IDs of the documents that a schema-changing [replace](#replace) dropped because they do not validate against its schema. The list is read from the state object of that epoch, and is empty for every other transaction. Today those IDs are only in the build's record, as [`droppedSurvivors`](observability.md#build-records) |
 | `Rejected { report }` | The builder rejected the whole transaction; `report` is its [quarantine report](#quarantine) |
 
+### Index status
+
+**`Producer::index_status(index, rejected_after)`** tells in one call where an index
+stands. A producer that looks from time to time sees every rejection, with no list of its
+open commits.
+
+| Field | Meaning |
+| --- | --- |
+| `state` | `missing` or `live` |
+| `epoch`, `committedAt` | The newest epoch, and when it was committed |
+| `appliedThrough` | A commit ID. Every transaction that storage shows with that ID or an earlier one is applied or rejected. A producer whose `commit` returned an ID knows that its transaction is handled when `appliedThrough` is the same or later. It can go back, because a commit record can arrive late ([the window](builder.md#the-window)) |
+| `pending` | `transactions`, how many committed transactions no epoch has handled, and `oldest`, the commit ID of the first |
+| `rejected` | The transactions that the epochs after `rejected_after` rejected, oldest first: `commit`, `epoch`, `reason`, `file`, `line`, and `rejectedAt`. Without `rejected_after`, every one in the list |
+| `isRejectedComplete` | Whether `rejected` has every one of them |
+
+To see each rejection one time, give the `epoch` of the last call as `rejected_after`. An
+epoch is exact. A time or a commit ID is not, because a transaction with an early ID can
+be rejected late.
+
+The list is in the [state object](formats/manifest.md#the-state-object) of the newest
+epoch. It holds what was rejected in the last `changeRetentionDays`, and at most 1,000
+transactions. `isRejectedComplete` is false when the list does not reach back to
+`rejected_after`. That is also so after an epoch of a builder that is older than this
+list. Then [`status`](#status) of a commit tells, or the
+[quarantine reports](#quarantine).
+
 ### Validation
 
 The library validates each operation when it is written, against the live schema (or, in a

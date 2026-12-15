@@ -49,6 +49,13 @@ struct GetOptions {
    claims: Option<Vec<Claim>>,
 }
 
+/// `indexStatus`'s options.
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct IndexStatusOptions {
+   rejected_after: Option<f64>,
+}
+
 /// `warm`'s options.
 #[derive(Deserialize, Default)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -124,6 +131,13 @@ impl Quarry {
       let commit_id = Ksuid::parse(&commit_id)?;
 
       to_json(&status_json(self.get_opened()?.producer.status(&index_id, &commit_id).await?))
+   }
+
+   async fn try_index_status(&self, index_id: String, options: Option<String>) -> Settled {
+      let options: IndexStatusOptions = optional_options(options, "indexStatus's options")?;
+      let rejected_after = to_integer(options.rejected_after, "rejectedAfter")?;
+
+      to_json(&self.get_opened()?.producer.index_status(&index_id, rejected_after).await?)
    }
 
    async fn try_set_settings(&self, index_id: String, settings: String) -> Settled {
@@ -241,6 +255,11 @@ impl Quarry {
    #[napi]
    pub async fn status(&self, index_id: String, commit_id: String) -> Result<JsOutcome> {
       settle(self.try_status(index_id, commit_id).await)
+   }
+
+   #[napi]
+   pub async fn index_status(&self, index_id: String, options: Option<String>) -> Result<JsOutcome> {
+      settle(self.try_index_status(index_id, options).await)
    }
 
    #[napi]

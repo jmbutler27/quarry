@@ -14,10 +14,12 @@ use serde_json::{Map, Number, Value};
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
-use crate::build::log::{get_commit_record_key, get_index_prefix, get_log_prefix, list_all};
+use crate::build::log::{get_commit_record_key, get_index_prefix, get_log_prefix, list_all, list_commit_records};
 use crate::build::quarantine::{get_report_prefix, parse_report, QuarantineReport};
 use crate::build::settings::{apply_settings_change, get_effective_settings, IndexSettings, DEFAULT_SETTINGS};
-use crate::build::state::{get_window_start, is_in_window, parse_state, StateObject};
+use crate::build::state::{
+   get_listing_start_after, get_window_start, is_in_window, parse_state, RejectedTransaction, RejectionList, StateObject,
+};
 use crate::clock::{Clock, SystemClock};
 use crate::errors::{QuarryError, Result};
 use crate::formats::crc64nvme::crc64nvme_base64;
@@ -60,6 +62,45 @@ pub enum Status {
 
    /// The builder rejected the whole transaction.
    Rejected { report: QuarantineReport },
+}
+
+/// Where an index stands ([`Producer::index_status`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IndexStatus {
+   pub index: String,
+   pub state: IndexState,
+
+   /// The newest epoch, and when it was committed.
+   pub epoch: Option<u64>,
+   pub committed_at: Option<String>,
+
+   /// Each transaction that is visible in storage and whose commit ID is at or before this
+   /// one is applied or rejected.
+   pub applied_through: Option<String>,
+   pub pending: PendingTransactions,
+
+   /// The transactions that the epochs after `rejected_after` rejected, oldest first.
+   pub rejected: Vec<RejectedTransaction>,
+
+   /// Whether `rejected` has every one of them. When it does not, the quarantine reports do.
+   pub is_rejected_complete: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum IndexState {
+   Missing,
+   Live,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PendingTransactions {
+   pub transactions: usize,
+
+   /// The commit ID of the first one.
+   pub oldest: Option<String>,
 }
 
 /// Writes transactions for indexes in one durable store.
@@ -383,6 +424,54 @@ impl Producer {
       transaction.set_synonyms(Some(&hash))?;
       transaction.commit().await?;
       Ok(hash)
+   }
+
+   /// Report where an index stands: its newest epoch, how far transactions are applied, and
+   /// which ones were rejected in the epochs after `rejected_after`, the `epoch` of the
+   /// caller's last status, or in every listed epoch without it (docs/producers.md#index-status).
+   pub async fn index_status(&self, index_id: &str, rejected_after: Option<u64>) -> Result<IndexStatus> {
+      assert_valid_index_id(index_id)?;
+
+      let live = self.read_live_epoch(index_id).await?;
+      let window = live.as_ref().and_then(|live| get_window_start(&live.state, &live.settings()));
+      let before_window = get_listing_start_after(window);
+      let commits = list_commit_records(self.store.as_ref(), index_id, before_window.as_deref()).await?;
+      let is_pending = |name: &String| live.as_ref().is_none_or(|live| live.is_pending(name));
+      let pending: Vec<String> = commits.into_iter().map(|commit| commit.name).filter(is_pending).collect();
+      let pending = PendingTransactions { transactions: pending.len(), oldest: pending.first().cloned() };
+
+      let Some(live) = live else {
+         return Ok(IndexStatus {
+            index: index_id.to_string(),
+            state: IndexState::Missing,
+            epoch: None,
+            committed_at: None,
+            applied_through: None,
+            pending,
+            rejected: Vec::new(),
+            is_rejected_complete: true,
+         });
+      };
+
+      // A commit record can come late, with a name before the watermark. So the watermark
+      // tells how far transactions are applied only when none is pending before it.
+      let applied_through = match &pending.oldest {
+         Some(oldest) => live.state.recent.iter().rfind(|name| *name < oldest).cloned().or(before_window),
+         None => live.state.watermark.clone(),
+      };
+      let after = rejected_after.unwrap_or(0);
+      let listed = live.state.rejections.unwrap_or(RejectionList { from: live.number + 1, list: Vec::new() });
+
+      Ok(IndexStatus {
+         index: index_id.to_string(),
+         state: IndexState::Live,
+         epoch: Some(live.number),
+         committed_at: Some(live.manifest.created_at),
+         applied_through,
+         pending,
+         is_rejected_complete: listed.from <= after + 1,
+         rejected: listed.list.into_iter().filter(|rejected| rejected.epoch > after).collect(),
+      })
    }
 
    async fn find_report(&self, index_id: &str, commit: &str, epoch: &Epoch) -> Result<Option<QuarantineReport>> {
