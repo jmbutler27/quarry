@@ -9,3 +9,5 @@ pub mod replica_store;
 pub mod run_bounded;
 #[cfg(feature = "s3")]
 pub mod s3_blob_store;
+#[cfg(feature = "s3")]
+pub mod s3_client;

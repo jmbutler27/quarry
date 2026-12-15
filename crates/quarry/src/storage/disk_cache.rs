@@ -43,6 +43,13 @@ pub struct DiskCacheOptions {
    pub max_object_bytes: u64,
 }
 
+impl DiskCacheOptions {
+   /// Options with every default.
+   pub fn new(directory: PathBuf, max_bytes: u64) -> DiskCacheOptions {
+      DiskCacheOptions { directory, max_bytes, max_object_bytes: DEFAULT_MAX_OBJECT_BYTES }
+   }
+}
+
 type Digest32 = [u8; 32];
 
 struct Entry {

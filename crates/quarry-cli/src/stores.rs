@@ -8,6 +8,7 @@ use std::sync::Arc;
 use quarry::storage::blob_store::BlobStore;
 use quarry::storage::fs_blob_store::FsBlobStore;
 use quarry::storage::s3_blob_store::S3BlobStore;
+use quarry::storage::s3_client::make_s3_client;
 
 /// Where the tiers live, as the command line gave it.
 pub struct StoreConfig {
@@ -85,8 +86,7 @@ fn open_local(data: &std::path::Path) -> Stores {
 async fn open_remote(durable: &str, serving: &str, allowed: &[String]) -> Result<Stores, String> {
    check_allowed(&[durable, serving], allowed)?;
 
-   let config = aws_config::load_defaults(aws_config::BehaviorVersion::latest()).await;
-   let client = aws_sdk_s3::Client::new(&config);
+   let client = make_s3_client(None).await;
 
    Ok(Stores {
       tiers: Tiers::Remote,

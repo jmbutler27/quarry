@@ -1829,8 +1829,6 @@ name = "quarry-cli"
 version = "0.6.0"
 dependencies = [
  "async-trait",
- "aws-config",
- "aws-sdk-s3",
  "base64 0.22.1",
  "clap",
  "futures",
@@ -1866,8 +1864,6 @@ dependencies = [
 name = "quarry-node"
 version = "0.6.0"
 dependencies = [
- "aws-config",
- "aws-sdk-s3",
  "indexmap",
  "napi",
  "napi-build",

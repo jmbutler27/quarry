@@ -12,8 +12,6 @@ publish = false
 crate-type = [ "cdylib" ]
 
 [dependencies]
-aws-config = { version = "1", default-features = false, features = [ "default-https-client", "rt-tokio", "behavior-version-latest" ] }
-aws-sdk-s3 = { version = "1", default-features = false, features = [ "default-https-client", "rt-tokio" ] }
 indexmap = { version = "2", features = [ "serde" ] }
 napi = { version = "2.16.17", default-features = false, features = [ "napi4", "tokio_rt" ] }
 napi-derive = "2.16.13"

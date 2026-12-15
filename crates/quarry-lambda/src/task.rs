@@ -9,9 +9,10 @@ use lambda_runtime::Diagnostic;
 use quarry::build::rebuild_job::RebuildTask;
 use quarry::engine::{Engine, EngineOptions};
 use quarry::storage::s3_blob_store::S3BlobStore;
+use quarry::storage::s3_client::make_s3_client;
 use serde_json::{json, Value};
 
-use crate::{failure, make_s3_client, millis_since, Settings};
+use crate::{failure, millis_since, Settings};
 
 pub struct TaskHost {
    engine: Engine,
@@ -19,7 +20,7 @@ pub struct TaskHost {
 
 impl TaskHost {
    pub async fn new(settings: Settings) -> TaskHost {
-      let client = make_s3_client().await;
+      let client = make_s3_client(None).await;
       let durable = Arc::new(S3BlobStore::new(client.clone(), settings.durable_bucket));
       let serving = Arc::new(S3BlobStore::new(client, settings.serving_bucket));
 

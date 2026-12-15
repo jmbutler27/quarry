@@ -5,37 +5,23 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use aws_sdk_s3::config::ResponseChecksumValidation;
 use quarry::cache::index_heat::IndexHeat;
+use quarry::cache::warm_objects::WarmObjects;
 use quarry::engine::{Engine, EngineOptions, GcOptions};
-use quarry::manifest::segment_entry::ObjectRole;
 use quarry::producer::producer::Producer;
 use quarry::storage::blob_store::BlobStore;
-use quarry::storage::disk_cache::{DiskCache, DiskCacheOptions, DEFAULT_MAX_OBJECT_BYTES};
+use quarry::storage::disk_cache::{DiskCache, DiskCacheOptions};
 use quarry::storage::express_store::ExpressStore;
 use quarry::storage::fs_blob_store::FsBlobStore;
-use quarry::storage::replica_store::{ReplicaOptions, ReplicaStore};
+use quarry::storage::replica_store::{ReplicaOptions, ReplicaStore, DEFAULT_MIN_QUERIES, DEFAULT_STREAMS};
 use quarry::storage::s3_blob_store::S3BlobStore;
+use quarry::storage::s3_client::make_s3_client;
 use serde::Deserialize;
 
 use crate::outcome::{invalid_arg, Failure};
 
 const MIB: u64 = 1024 * 1024;
 const DEFAULT_MAX_SOCKETS: usize = 64;
-const DEFAULT_REPLICA_STREAMS: usize = 4;
-
-/// With `hotIndexes`, the decayed query count an index needs before the replica copies
-/// its objects, as the Lambda query host's `REPLICA_MIN_QUERIES`.
-const DEFAULT_REPLICA_MIN_QUERIES: f64 = 4.0;
-
-/// Bytes per ranged read while copying a matrix, as the Lambda query host uses.
-const REPLICA_CHUNK_BYTES: u64 = 8 * 1024 * 1024;
-
-/// The vector objects to copy, the signatures and row maps that every probe scans first.
-fn list_replica_suffixes() -> Vec<String> {
-   ["/binary.bin", "/rowmap.bin", "/i8.bin"].iter().map(|suffix| suffix.to_string()).collect()
-}
-
 /// `QuarryOptions` in `index.d.ts`.
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -56,32 +42,6 @@ pub struct Options {
    max_sockets: Option<usize>,
    read_only_serving: Option<bool>,
    compress_parts: Option<bool>,
-}
-
-/// Which objects of a warm index to copy: `WarmObjects` in `index.d.ts`.
-#[derive(Deserialize, Clone, Copy, Default, PartialEq, Eq, Debug)]
-#[serde(rename_all = "camelCase")]
-pub enum WarmObjects {
-   /// Every object a query may read.
-   #[default]
-   All,
-
-   /// The small objects that every query reads, and the vector objects, which are the
-   /// only reads that the memory cache never keeps.
-   Vectors,
-
-   /// Nothing: the index is warm no more, and the copies that `warm` pinned are removed.
-   None,
-}
-
-impl WarmObjects {
-   pub fn list_roles(self) -> Option<&'static [ObjectRole]> {
-      match self {
-         WarmObjects::All => None,
-         WarmObjects::Vectors => Some(&[ObjectRole::Small, ObjectRole::VectorSignatures, ObjectRole::VectorRows]),
-         WarmObjects::None => Some(&[]),
-      }
-   }
 }
 
 struct Tiers {
@@ -195,22 +155,12 @@ fn open_local(data: &Path) -> Tiers {
    }
 }
 
-/// Makes an S3 client. Every engine object carries its own integrity checks, so
-/// checksumming every read response only costs processor time.
-async fn make_s3_client() -> aws_sdk_s3::Client {
-   let config = aws_config::load_defaults(aws_config::BehaviorVersion::latest()).await;
-   let s3_config =
-      aws_sdk_s3::config::Builder::from(&config).response_checksum_validation(ResponseChecksumValidation::WhenRequired).build();
-
-   aws_sdk_s3::Client::from_conf(s3_config)
-}
-
 async fn open_remote(durable_bucket: &str, serving_bucket: Option<&str>, max_sockets: usize, is_read_only: bool) -> Tiers {
    // The serving tier's adapter needs a TLS provider; one the process already installed
    // serves as well.
    let _ = rustls::crypto::ring::default_provider().install_default();
 
-   let client = make_s3_client().await;
+   let client = make_s3_client(None).await;
    let region = client.config().region().map(|region| region.to_string()).unwrap_or_else(|| "us-east-1".to_string());
    let durable: Arc<dyn BlobStore> = Arc::new(S3BlobStore::new(client.clone(), durable_bucket.to_string()));
    let serving: Arc<dyn BlobStore> = match serving_bucket {
@@ -242,11 +192,7 @@ fn with_disk_cache(serving: Arc<dyn BlobStore>, options: &Options) -> Result<Arc
    match (&options.disk_cache_directory, options.disk_cache_mb) {
       (None, None) => Ok(serving),
       (Some(directory), Some(mb)) => {
-         let cache_options = DiskCacheOptions {
-            directory: directory.clone(),
-            max_bytes: mb.saturating_mul(MIB),
-            max_object_bytes: DEFAULT_MAX_OBJECT_BYTES,
-         };
+         let cache_options = DiskCacheOptions::new(directory.clone(), mb.saturating_mul(MIB));
 
          Ok(Arc::new(DiskCache::new(serving, cache_options)?))
       }
@@ -266,13 +212,10 @@ fn make_replica(
       (None, None) => Ok(None),
       (Some(directory), Some(mb)) => {
          let replica_options = ReplicaOptions {
-            directory: directory.clone(),
-            max_bytes: mb.saturating_mul(MIB),
-            chunk_bytes: REPLICA_CHUNK_BYTES,
-            streams: options.replica_streams.unwrap_or(DEFAULT_REPLICA_STREAMS).max(1),
-            suffixes: list_replica_suffixes(),
+            streams: options.replica_streams.unwrap_or(DEFAULT_STREAMS).max(1),
             heat,
-            min_queries: options.replica_min_queries.unwrap_or(DEFAULT_REPLICA_MIN_QUERIES),
+            min_queries: options.replica_min_queries.unwrap_or(DEFAULT_MIN_QUERIES),
+            ..ReplicaOptions::new(directory.clone(), mb.saturating_mul(MIB))
          };
 
          let replica = Arc::new(ReplicaStore::new(serving, replica_options)?);

@@ -25,10 +25,11 @@ use quarry::engine::{Engine, EngineOptions, GcOptions};
 use quarry::errors::Result;
 use quarry::storage::blob_store::BlobStore;
 use quarry::storage::s3_blob_store::S3BlobStore;
+use quarry::storage::s3_client::make_s3_client;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-use crate::{diagnostic, failure, make_s3_client, Settings};
+use crate::{diagnostic, failure, Settings};
 
 /// The least time left at which the host still starts another index. A collection run
 /// cannot be stopped partway by its host, and one that the function's timeout stops
@@ -96,7 +97,7 @@ pub struct GcHost {
 
 impl GcHost {
    pub async fn new(settings: Settings) -> GcHost {
-      let client = make_s3_client().await;
+      let client = make_s3_client(None).await;
 
       GcHost::over(
          Arc::new(S3BlobStore::new(client.clone(), settings.durable_bucket)),

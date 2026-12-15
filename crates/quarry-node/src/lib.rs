@@ -14,6 +14,7 @@ use std::sync::{Arc, OnceLock};
 use indexmap::IndexMap;
 use napi::bindgen_prelude::*;
 use napi_derive::napi;
+use quarry::cache::warm_objects::WarmObjects;
 use quarry::errors::QuarryError;
 use quarry::formats::permissions::Claim;
 use quarry::ids::ksuid::Ksuid;
@@ -52,7 +53,7 @@ struct GetOptions {
 #[derive(Deserialize, Default)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct WarmOptions {
-   objects: Option<stores::WarmObjects>,
+   objects: Option<WarmObjects>,
 }
 
 /// Registers the extension that keeps each Lambda invocation open after its response

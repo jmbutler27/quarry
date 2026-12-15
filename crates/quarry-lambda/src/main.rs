@@ -22,7 +22,6 @@ mod task;
 use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
-use aws_sdk_s3::config::ResponseChecksumValidation;
 use lambda_runtime::{service_fn, Diagnostic, Error, LambdaEvent};
 use quarry_after_response as after_response;
 use serde_json::Value;
@@ -84,17 +83,6 @@ pub fn millis_since(at: Instant) -> f64 {
 
 pub fn loaded_at() -> Instant {
    *LOADED_AT.get_or_init(Instant::now)
-}
-
-/// Makes an S3 client with its own configuration and connections. Every engine object
-/// carries its own integrity checks, so checksumming every read response only costs
-/// processor time.
-pub async fn make_s3_client() -> aws_sdk_s3::Client {
-   let config = aws_config::load_defaults(aws_config::BehaviorVersion::latest()).await;
-   let s3_config =
-      aws_sdk_s3::config::Builder::from(&config).response_checksum_validation(ResponseChecksumValidation::WhenRequired).build();
-
-   aws_sdk_s3::Client::from_conf(s3_config)
 }
 
 /// A failure the runtime reports under its own error type, so a workflow can tell a

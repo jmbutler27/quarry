@@ -29,10 +29,11 @@ use quarry::engine::{Engine, EngineOptions};
 use quarry::errors::{QuarryError, Result};
 use quarry::storage::blob_store::BlobStore;
 use quarry::storage::s3_blob_store::S3BlobStore;
+use quarry::storage::s3_client::make_s3_client;
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-use crate::{diagnostic, failure, make_s3_client, Settings};
+use crate::{diagnostic, failure, Settings};
 
 /// A segment write stage takes up to about 11 minutes; a commit, a few.
 const STAGE_RESERVE: Duration = Duration::from_secs(12 * 60);
@@ -183,7 +184,7 @@ fn get_commit_index(key: &str) -> Option<String> {
 
 impl BuildHost {
    pub async fn new(settings: Settings) -> BuildHost {
-      let client = make_s3_client().await;
+      let client = make_s3_client(None).await;
       let config = aws_config::load_defaults(aws_config::BehaviorVersion::latest()).await;
 
       BuildHost {

@@ -58,6 +58,29 @@ pub struct ReplicaOptions {
    pub min_queries: f64,
 }
 
+/// The vector objects of a segment, the signatures and row maps that every probe scans
+/// first.
+const VECTOR_SUFFIXES: [&str; 3] = ["/binary.bin", "/rowmap.bin", "/i8.bin"];
+
+pub const DEFAULT_CHUNK_BYTES: u64 = 8 * 1024 * 1024;
+pub const DEFAULT_STREAMS: usize = 4;
+pub const DEFAULT_MIN_QUERIES: f64 = 4.0;
+
+impl ReplicaOptions {
+   /// Options with every default, which copy the vector objects that reads ask for.
+   pub fn new(directory: PathBuf, max_bytes: u64) -> ReplicaOptions {
+      ReplicaOptions {
+         directory,
+         max_bytes,
+         chunk_bytes: DEFAULT_CHUNK_BYTES,
+         streams: DEFAULT_STREAMS,
+         suffixes: VECTOR_SUFFIXES.iter().map(|suffix| suffix.to_string()).collect(),
+         heat: None,
+         min_queries: DEFAULT_MIN_QUERIES,
+      }
+   }
+}
+
 enum Entry {
    Queued,
    Copying,
