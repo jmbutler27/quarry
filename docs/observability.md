@@ -15,7 +15,12 @@ parts:
      the cloud, the records become metrics and searchable logs. Locally, the records are
      printed or written to a file.
 
-Today, a search reports only its [`reads` counts](query.md#response).
+Today, a search reports only its [`reads` counts](query.md#response). To see each read,
+set the environment variable `QUARRY_READ_TRACE` to a file path before the process starts.
+Then every read that a search or a get makes appends one JSON line to that file: `key`,
+`offset` and `length` (null for a whole object), `bytes`, `us` (the microseconds that the
+read took), and `local` (true when a disk cache or a local replica answered it). The
+trace is for local analysis only: it slows each read.
 
 **Planned, not built:** the use of the same records for two purposes,
 [read-budget tests](testing.md#read-budget-tests) and production dashboards and alarms.

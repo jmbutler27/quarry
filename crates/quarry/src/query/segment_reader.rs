@@ -5,6 +5,7 @@ use std::any::Any;
 use std::collections::HashMap;
 use std::future::Future;
 use std::sync::Arc;
+use std::time::Instant;
 
 use bytes::Bytes;
 use futures::future::try_join_all;
@@ -32,6 +33,7 @@ use crate::formats::segment_meta::parse_segment_meta;
 use crate::formats::vectors::{parse_partition_directory, parse_row_map, PartitionDirectory, RowOwner};
 use crate::manifest::segment_entry::{SegmentEntry, SpansRef, VectorFieldRecord};
 use crate::metrics::read_context::record_read;
+use crate::metrics::read_trace::{is_tracing, run_traced_read, trace_read};
 use crate::query::shared_dictionary::SharedDictionary;
 use crate::storage::blob_store::{BlobStore, ByteRange};
 
@@ -101,6 +103,19 @@ impl TieredStore {
    }
 
    pub async fn get(&self, key: &str, range: Option<ByteRange>) -> Result<Bytes> {
+      if !is_tracing() {
+         return self.get_untraced(key, range).await;
+      }
+
+      let started = Instant::now();
+      let (result, is_local) = run_traced_read(self.get_untraced(key, range)).await;
+      let bytes = result.as_ref().map_or(0, |bytes| bytes.len() as u64);
+
+      trace_read(key, range, bytes, started.elapsed().as_micros() as u64, is_local);
+      result
+   }
+
+   async fn get_untraced(&self, key: &str, range: Option<ByteRange>) -> Result<Bytes> {
       let bytes = match self.serving.get(key, range).await {
          Ok(bytes) => bytes,
          Err(err @ QuarryError::CorruptData(_)) => return Err(err),

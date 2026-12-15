@@ -82,6 +82,7 @@ pub fn record_read(bytes: u64) {
 
 /// Record that a read counted by `record_read` came from a local copy, not storage.
 pub fn record_local_read(bytes: u64) {
+   crate::metrics::read_trace::mark_local_read();
    let _ = STATS.try_with(|stats| {
       stats.local_requests.fetch_add(1, Ordering::Relaxed);
       stats.local_bytes.fetch_add(bytes, Ordering::Relaxed);
