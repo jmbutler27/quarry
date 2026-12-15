@@ -278,7 +278,7 @@ entry point of the core.
 ### BlobStore
 
 A `BlobStore` is a flat namespace of immutable objects that are addressed by key. It has
-five operations.
+six operations.
 
 | Operation | Inputs | Result |
 | --- | --- | --- |
@@ -286,10 +286,11 @@ five operations.
 | `head` | A key | The object's size in bytes, its CRC64NVME checksum, and its last-modified time in milliseconds since the Unix epoch; or "absent" when the key does not exist |
 | `put_if_absent` | A key, the body, and the body's CRC64NVME checksum | `created` when this call created the object, or `exists` when an object already had that key |
 | `list` | A prefix, and optionally a `start_after` key, a `delimiter`, and a `limit`; on an unordered store, a `continuation` instead of `start_after` and `delimiter` | Entries (each a key with its last-modified time), rolled-up `prefixes`, a `truncated` flag, and, when truncated, `next_start_after` (on an unordered store, `continuation`) |
+| `copy_if_absent` | Another store, and a key | As `put_if_absent`, with the object that the other store has under that key. Fails with NotFound when the other store does not have it. The caller checks the copy with `head` |
 | `delete` | A key | Success, including when the key does not exist |
 
-There is no overwrite, append, rename, or copy. A copy between tiers is a `get` from one
-store and a `put_if_absent` on the other store.
+There is no overwrite, append, or rename. The default `copy_if_absent` is a `get` from the
+other store and a `put_if_absent`.
 
 Every `BlobStore` must guarantee:
 
@@ -432,6 +433,7 @@ Amazon S3. In the `quarry` crate, only that feature depends on the AWS SDK.
 | `head` | `HeadObject` with `ChecksumMode: ENABLED` | Returns `ContentLength`, the CRC64NVME checksum (base64), and `LastModified`. `NotFound` becomes absent |
 | `put_if_absent` | One `PutObject` with `If-None-Match: *` and the `x-amz-checksum-crc64nvme` header; never a multipart upload | HTTP 412 Precondition Failed means `exists`. HTTP 409 `ConditionalRequestConflict` (a concurrent conditional write in flight) is retried. S3 rejects a body that fails the checksum |
 | `list` | `ListObjectsV2` with `Prefix`, `StartAfter`, `Delimiter`, and `MaxKeys` | Each entry carries its `LastModified`; `CommonPrefixes` become `prefixes`; `IsTruncated` sets `truncated`, and the adapter computes `next_start_after` from the page's last item. On a directory bucket, which neither orders its listings nor supports `StartAfter`, it lists every key under the prefix with `ContinuationToken`, sorts them, and pages the sorted list by `start_after` itself |
+| `copy_if_absent` | From another general-purpose bucket, `CopyObject` with `If-None-Match: *`, so the bytes do not pass through the process | The results are as for `put_if_absent`. When the bucket refuses the copy (HTTP 403 or 501), the adapter reads and puts the object, and makes every later copy that way. The limit of 5 GB is the same |
 | `delete` | `DeleteObject` | Idempotent: deleting a missing key succeeds |
 
 **Single-request writes.** The engine writes every object with a single `PutObject`. Thus,
@@ -470,10 +472,12 @@ engine or any other, can overwrite an object by mistake:
 }
 ```
 
-With this policy, S3 refuses `CopyObject` into the bucket. For that reason, the mirror
-step copies with `get` and `put_if_absent` and not with a server-side copy. If the bucket
-type of the serving bucket supports an equivalent condition, apply the same rule to the
-serving bucket. In all cases, give write access to the serving bucket only to builders.
+With this policy, S3 can refuse `CopyObject` into the bucket, also with `If-None-Match`.
+Then `copy_if_absent` reads and puts each object, and the process that copies needs memory
+for the objects in flight. A builder's copy to the serving tier always reads and puts,
+because it has most of the bytes already. If the bucket type of the serving bucket
+supports an equivalent condition, apply the same rule to the serving bucket. In all cases,
+give write access to the serving bucket only to builders.
 
 **Read-only sessions.** S3 authorizes each request to a directory bucket with a session
 from `CreateSession`. A session permits reads and writes unless the request for the

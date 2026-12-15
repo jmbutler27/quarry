@@ -2,20 +2,23 @@
 //! writes (`If-None-Match: *`) and carry the object's CRC64NVME checksum, which S3
 //! verifies and stores; S3's own write times are the storage times.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use aws_sdk_s3::error::{ProvideErrorMetadata, SdkError};
 use aws_sdk_s3::operation::list_objects_v2::ListObjectsV2Output;
-use aws_sdk_s3::types::ChecksumMode;
+use aws_sdk_s3::types::{ChecksumAlgorithm, ChecksumMode};
 use bytes::Bytes;
 
 use aws_sdk_s3::primitives::ByteStream;
 
 use crate::errors::{QuarryError, Result};
 use crate::formats::crc64nvme::crc64nvme_base64;
-use crate::storage::blob_store::{BlobMetadata, BlobStore, ByteRange, ListEntry, ListOptions, ListResult, PutResult, DEFAULT_LIST_LIMIT};
+use crate::storage::blob_store::{
+   copy_through, BlobMetadata, BlobStore, ByteRange, ListEntry, ListOptions, ListResult, PutResult, DEFAULT_LIST_LIMIT,
+};
 use crate::storage::keys::{assert_valid_key, get_start_after_prefix, page_listing};
 
 const LISTING_REUSE: Duration = Duration::from_secs(60);
@@ -81,12 +84,21 @@ pub struct S3BlobStore {
    client: aws_sdk_s3::Client,
    bucket: String,
    listing: Mutex<Option<CachedListing>>,
+
+   /// Whether the bucket refused a server-side copy.
+   refuses_copies: AtomicBool,
+}
+
+/// What a server-side copy came to.
+enum Copied {
+   Done(PutResult),
+   Refused,
 }
 
 impl S3BlobStore {
    /// `client` is one the host configures: region, credentials, and connection pool.
    pub fn new(client: aws_sdk_s3::Client, bucket: String) -> S3BlobStore {
-      S3BlobStore { client, bucket, listing: Mutex::new(None) }
+      S3BlobStore { client, bucket, listing: Mutex::new(None), refuses_copies: AtomicBool::new(false) }
    }
 
    pub fn bucket(&self) -> &str {
@@ -116,6 +128,47 @@ impl S3BlobStore {
 
          if is_s3_error(&err, &["PreconditionFailed"], 412) {
             return Ok(PutResult::Exists);
+         }
+
+         if !is_s3_error(&err, &["ConditionalRequestConflict"], 409) || attempt >= MAX_CONFLICT_RETRIES {
+            return Err(to_error(err));
+         }
+
+         attempt += 1;
+         tokio::time::sleep(Duration::from_millis(CONFLICT_RETRY_MILLIS * u64::from(attempt))).await;
+      }
+   }
+
+   /// Copies in S3, with `If-None-Match: *`. A bucket whose policy demands conditional writes
+   /// can refuse copies that have the condition too, with 403 or 501.
+   async fn copy_conditionally(&self, source_bucket: &str, key: &str) -> Result<Copied> {
+      let mut attempt = 0;
+
+      loop {
+         let request = self
+            .client
+            .copy_object()
+            .copy_source(format!("{source_bucket}/{key}"))
+            .bucket(&self.bucket)
+            .key(key)
+            .if_none_match("*")
+            .checksum_algorithm(ChecksumAlgorithm::Crc64Nvme);
+
+         let err = match request.send().await {
+            Ok(_) => return Ok(Copied::Done(PutResult::Created)),
+            Err(err) => err,
+         };
+
+         if is_s3_error(&err, &["PreconditionFailed"], 412) {
+            return Ok(Copied::Done(PutResult::Exists));
+         }
+
+         if is_s3_error(&err, &["AccessDenied"], 403) || is_s3_error(&err, &["NotImplemented"], 501) {
+            return Ok(Copied::Refused);
+         }
+
+         if is_not_found(&err) {
+            return Err(QuarryError::NotFound(key.to_string()));
          }
 
          if !is_s3_error(&err, &["ConditionalRequestConflict"], 409) || attempt >= MAX_CONFLICT_RETRIES {
@@ -265,10 +318,154 @@ impl BlobStore for S3BlobStore {
       self.put_conditionally(key, body, crc64nvme).await
    }
 
+   fn get_bucket(&self) -> Option<&str> {
+      (!is_directory_bucket(&self.bucket)).then_some(self.bucket.as_str())
+   }
+
+   /// A copy that S3 makes, so the bytes do not pass through this process. When the bucket
+   /// refuses that, this copy and every later one is a get and a put.
+   async fn copy_if_absent(&self, source: &dyn BlobStore, key: &str) -> Result<PutResult> {
+      assert_valid_key(key)?;
+
+      if let Some(bucket) = source.get_bucket().filter(|_| !self.refuses_copies.load(Ordering::Relaxed)) {
+         match self.copy_conditionally(bucket, key).await? {
+            Copied::Done(result) => return Ok(result),
+            Copied::Refused => self.refuses_copies.store(true, Ordering::Relaxed),
+         }
+      }
+
+      copy_through(self, source, key).await
+   }
+
    async fn delete(&self, key: &str) -> Result<()> {
       assert_valid_key(key)?;
       self.client.delete_object().bucket(&self.bucket).key(key).send().await.map_err(to_error)?;
 
       Ok(())
+   }
+}
+
+#[cfg(test)]
+mod tests {
+   use std::sync::{Arc, Mutex};
+
+   use aws_sdk_s3::config::http::HttpResponse;
+   use aws_sdk_s3::config::{BehaviorVersion, Credentials, HttpClient, Region, RuntimeComponents};
+   use aws_sdk_s3::primitives::SdkBody;
+   use aws_smithy_runtime_api::client::http::{HttpConnector, HttpConnectorFuture, HttpConnectorSettings, SharedHttpConnector};
+   use aws_smithy_runtime_api::client::orchestrator::HttpRequest;
+   use aws_smithy_runtime_api::http::StatusCode;
+
+   use super::*;
+   use crate::testing::memory_blob_store::MemoryBlobStore;
+
+   /// What a request to S3 carried.
+   #[derive(Debug, Clone, PartialEq, Eq)]
+   struct Seen {
+      method: String,
+      copy_source: Option<String>,
+      condition: Option<String>,
+   }
+
+   /// An HTTP client that answers every copy with one status and code, and every other
+   /// request with success, and keeps each request's method and headers.
+   #[derive(Debug, Clone)]
+   struct FakeS3 {
+      copy_status: u16,
+      copy_code: &'static str,
+      seen: Arc<Mutex<Vec<Seen>>>,
+   }
+
+   impl HttpConnector for FakeS3 {
+      fn call(&self, request: HttpRequest) -> HttpConnectorFuture {
+         let header = |name: &str| request.headers().get(name).map(String::from);
+         let copy_source = header("x-amz-copy-source");
+         let (status, body) = match &copy_source {
+            Some(_) if self.copy_status == 200 => (200, "<CopyObjectResult></CopyObjectResult>".to_string()),
+            Some(_) => (self.copy_status, format!("<Error><Code>{}</Code></Error>", self.copy_code)),
+            None if request.method() == "GET" => (200, "body".to_string()),
+            None => (200, String::new()),
+         };
+
+         self.seen.lock().unwrap().push(Seen { method: request.method().to_string(), copy_source, condition: header("if-none-match") });
+         HttpConnectorFuture::ready(Ok(HttpResponse::new(StatusCode::try_from(status).unwrap(), SdkBody::from(body))))
+      }
+   }
+
+   impl HttpClient for FakeS3 {
+      fn http_connector(&self, _: &HttpConnectorSettings, _: &RuntimeComponents) -> SharedHttpConnector {
+         SharedHttpConnector::new(self.clone())
+      }
+   }
+
+   fn make_store(http: &FakeS3, bucket: &str) -> S3BlobStore {
+      let config = aws_sdk_s3::Config::builder()
+         .behavior_version(BehaviorVersion::latest())
+         .region(Region::new("us-east-1"))
+         .credentials_provider(Credentials::new("key", "secret", None, None, "test"))
+         .http_client(http.clone())
+         .build();
+
+      S3BlobStore::new(aws_sdk_s3::Client::from_conf(config), bucket.to_string())
+   }
+
+   fn make_stores(copy_status: u16, copy_code: &'static str) -> (FakeS3, S3BlobStore, S3BlobStore) {
+      let http = FakeS3 { copy_status, copy_code, seen: Arc::default() };
+      let (source, target) = (make_store(&http, "source"), make_store(&http, "target"));
+
+      (http, source, target)
+   }
+
+   #[tokio::test]
+   async fn copies_between_buckets_in_s3_and_only_if_absent() {
+      let (http, source, target) = make_stores(200, "");
+
+      assert_eq!(target.copy_if_absent(&source, "a/b").await.unwrap(), PutResult::Created);
+      assert_eq!(
+         *http.seen.lock().unwrap(),
+         [Seen { method: "PUT".to_string(), copy_source: Some("source/a/b".to_string()), condition: Some("*".to_string()) }]
+      );
+
+      let (_, source, target) = make_stores(412, "PreconditionFailed");
+
+      assert_eq!(target.copy_if_absent(&source, "a/b").await.unwrap(), PutResult::Exists);
+
+      let (_, source, target) = make_stores(404, "NoSuchKey");
+
+      assert!(matches!(target.copy_if_absent(&source, "a/b").await, Err(QuarryError::NotFound(_))));
+   }
+
+   #[tokio::test]
+   async fn a_bucket_that_refuses_copies_is_asked_once_and_then_written() {
+      for (status, code) in [(403, "AccessDenied"), (501, "NotImplemented")] {
+         let (http, source, target) = make_stores(status, code);
+         let count_copies = || http.seen.lock().unwrap().iter().filter(|seen| seen.copy_source.is_some()).count();
+
+         assert_eq!(target.copy_if_absent(&source, "a/b").await.unwrap(), PutResult::Created);
+
+         // The SDK itself repeats a request that a 501 answered.
+         let copies = count_copies();
+
+         assert!(copies == 1 || (copies > 1 && status == 501), "{copies} for {status}");
+         assert_eq!(target.copy_if_absent(&source, "a/b").await.unwrap(), PutResult::Created);
+         assert_eq!(count_copies(), copies, "the second one does not ask");
+
+         let seen = http.seen.lock().unwrap().clone();
+         let puts = seen.iter().filter(|seen| seen.method == "PUT" && seen.copy_source.is_none() && seen.condition.as_deref() == Some("*"));
+
+         assert_eq!(puts.count(), 2);
+         assert!(target.refuses_copies.load(Ordering::Relaxed));
+      }
+   }
+
+   #[tokio::test]
+   async fn copies_from_a_store_that_is_no_bucket_by_reading_it() {
+      let (http, _, target) = make_stores(200, "");
+      let source = MemoryBlobStore::new();
+      let body = Bytes::from_static(b"body");
+
+      source.put_if_absent("a/b", body.clone(), &crc64nvme_base64(&body)).await.unwrap();
+      assert_eq!(target.copy_if_absent(&source, "a/b").await.unwrap(), PutResult::Created);
+      assert!(http.seen.lock().unwrap().iter().all(|seen| seen.copy_source.is_none()));
    }
 }

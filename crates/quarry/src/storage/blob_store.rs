@@ -6,6 +6,7 @@ use async_trait::async_trait;
 use bytes::Bytes;
 
 use crate::errors::{QuarryError, Result};
+use crate::formats::crc64nvme::crc64nvme_base64;
 
 pub const DEFAULT_LIST_LIMIT: usize = 1000;
 
@@ -50,6 +51,14 @@ pub enum PutResult {
    Exists,
 }
 
+/// Copies an object by reading it here and putting it there, only if absent.
+pub async fn copy_through<S: BlobStore + ?Sized>(target: &S, source: &dyn BlobStore, key: &str) -> Result<PutResult> {
+   let body = source.get(key, None).await?;
+   let checksum = crc64nvme_base64(&body);
+
+   target.put_if_absent(key, body, &checksum).await
+}
+
 /// One tier of object storage. A missing object is `QuarryError::NotFound` from `get`
 /// and `None` from `head`.
 #[async_trait]
@@ -67,6 +76,19 @@ pub trait BlobStore: Send + Sync {
    async fn put_if_absent(&self, key: &str, body: Bytes, crc64nvme: &str) -> Result<PutResult> {
       let _ = (body, crc64nvme);
       Err(QuarryError::Other(format!("store is read-only: cannot write {key}")))
+   }
+
+   /// The S3 general-purpose bucket that this store is, when it is one, so that another
+   /// bucket can copy from it without moving the bytes through this process.
+   fn get_bucket(&self) -> Option<&str> {
+      None
+   }
+
+   /// Copies an object of another store to the same key here, only if no object with that key
+   /// exists, as `put_if_absent` does. A missing source is `NotFound`. The caller checks the
+   /// size and checksum of the copy with `head`.
+   async fn copy_if_absent(&self, source: &dyn BlobStore, key: &str) -> Result<PutResult> {
+      copy_through(self, source, key).await
    }
 
    /// Deletes an object; succeeds when the object is already absent.
