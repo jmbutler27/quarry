@@ -16,7 +16,7 @@ use crate::build::log::{get_index_prefix, get_log_prefix, get_segment_prefix, li
 use crate::build::rebuild_job::{RebuildMode, RebuildTask};
 use crate::build::settings::{get_effective_settings, DEFAULT_SETTINGS};
 use crate::cache::index_heat::IndexHeat;
-use crate::cache::lru_cache::{Admit, LruCache};
+use crate::cache::lru_cache::{Admit, CacheStats, LruCache};
 use crate::clock::{Clock, SystemClock};
 use crate::errors::{QuarryError, Result};
 use crate::gc::collect::{collect, CollectOptions, CollectionRecord};
@@ -295,6 +295,12 @@ impl Engine {
       }
    }
 
+   /// What the memory cache holds, and how often it answered.
+   pub fn get_cache_stats(&self) -> CacheStats {
+      self.context.cache.get_stats()
+   }
+
+   /// Count a query of an index that exists: a caller can name any number that do not.
    fn record_query(&self, index: &str) {
       if let Some(heat) = &self.index_heat {
          heat.record(index);
@@ -310,9 +316,10 @@ impl Engine {
 
    /// Record a request and resolve its epoch, the newest when it names none, and its defaults.
    async fn resolve_request(&self, request: &SearchRequest) -> Result<(Arc<CachedManifest>, NormalizedRequest)> {
+      let epoch = self.resolve_epoch(&request.index, request.epoch.map(|epoch| epoch as u64)).await?;
+
       self.record_query(&request.index);
 
-      let epoch = self.resolve_epoch(&request.index, request.epoch.map(|epoch| epoch as u64)).await?;
       let manifest = self.get_manifest(&request.index, epoch).await?;
       let normalized = normalize_request(request, &manifest.view.schema)?;
 
@@ -393,9 +400,10 @@ impl Engine {
    /// Fetch documents by ID (docs/query.md#get-by-id): the stored fields and version of
    /// each ID eligible in the epoch, the newest when `epoch` is `None`, for `claims`.
    pub async fn get(&self, index_id: &str, ids: &[String], epoch: Option<u64>, claims: Option<Vec<Claim>>) -> Result<GetResponse> {
+      let epoch = self.resolve_epoch(index_id, epoch).await?;
+
       self.record_query(index_id);
 
-      let epoch = self.resolve_epoch(index_id, epoch).await?;
       let manifest = self.get_manifest(index_id, epoch).await?;
 
       get_epoch(&self.context, &manifest.view, ids, claims.as_deref().unwrap_or(&[])).await

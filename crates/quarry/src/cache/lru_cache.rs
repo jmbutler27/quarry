@@ -5,6 +5,7 @@ use std::collections::HashMap;
 use std::future::Future;
 use std::sync::{Arc, Mutex};
 
+use serde::Serialize;
 use tokio::sync::OnceCell;
 
 use crate::errors::Result;
@@ -20,7 +21,17 @@ struct State<V> {
    pending: HashMap<String, Arc<OnceCell<V>>>,
    size: u64,
    hits: u64,
+   misses: u64,
    tick: u64,
+}
+
+/// What a cache holds and how often it answered, since it was made.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CacheStats {
+   pub bytes: u64,
+   pub hits: u64,
+   pub misses: u64,
 }
 
 /// Decides whether a newly loaded key is kept.
@@ -46,7 +57,7 @@ impl<V: Clone> LruCache<V> {
    }
 
    pub fn with_admit(capacity: u64, admit: Option<Admit>) -> LruCache<V> {
-      let state = State { entries: HashMap::new(), pending: HashMap::new(), size: 0, hits: 0, tick: 0 };
+      let state = State { entries: HashMap::new(), pending: HashMap::new(), size: 0, hits: 0, misses: 0, tick: 0 };
 
       LruCache { capacity, admit, state: Mutex::new(state) }
    }
@@ -57,6 +68,12 @@ impl<V: Clone> LruCache<V> {
 
    pub fn hits(&self) -> u64 {
       self.lock().hits
+   }
+
+   pub fn get_stats(&self) -> CacheStats {
+      let state = self.lock();
+
+      CacheStats { bytes: state.size, hits: state.hits, misses: state.misses }
    }
 
    pub fn get(&self, key: &str) -> Option<V> {
@@ -119,6 +136,7 @@ impl<V: Clone> LruCache<V> {
             None => {
                let cell = Arc::new(OnceCell::new());
 
+               state.misses += 1;
                state.pending.insert(key.to_string(), cell.clone());
                cell
             }
@@ -217,6 +235,6 @@ mod tests {
 
       assert!(results.iter().all(|result| matches!(result, Ok(7))));
       assert_eq!(loads.load(Ordering::SeqCst), 1);
-      assert_eq!(cache.hits(), 3);
+      assert_eq!(cache.get_stats(), CacheStats { bytes: 1, hits: 3, misses: 1 });
    }
 }

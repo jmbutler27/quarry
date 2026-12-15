@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 use serde_json::json;
 
+use quarry::cache::index_heat::IndexHeat;
 use quarry::engine::{Engine, EngineOptions};
 use quarry::producer::producer::Producer;
 use quarry::query::request::SearchRequest;
@@ -36,6 +37,19 @@ async fn count_hits(engine: &Engine, index: &str) -> usize {
 
 fn count_calls(store: &CountingBlobStore, operation: StoreOperation) -> usize {
    store.calls().iter().filter(|call| call.operation == operation).count()
+}
+
+#[tokio::test]
+async fn counts_no_queries_of_an_index_that_does_not_exist() {
+   let store: Arc<dyn BlobStore> = Arc::new(MemoryBlobStore::new());
+   let heat = Arc::new(IndexHeat::new(10));
+   let engine = Engine::new(EngineOptions { index_heat: Some(heat.clone()), ..EngineOptions::with_one_tier(store.clone()) });
+
+   build_index(&store, "a").await;
+   count_hits(&engine, "a").await;
+   assert!(engine.get("none", &["a".to_string()], None, None).await.is_err());
+   assert!(heat.get_last_query("a").is_some());
+   assert!(heat.get_last_query("none").is_none());
 }
 
 #[tokio::test]
