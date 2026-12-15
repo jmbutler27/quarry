@@ -11,6 +11,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use async_trait::async_trait;
 use bytes::Bytes;
+use serde::Serialize;
 use sha2::{Digest, Sha256};
 
 use crate::errors::{QuarryError, Result};
@@ -29,6 +30,10 @@ const WRITES_IN_FLIGHT: usize = 32;
 /// Kept files larger than this are read on a blocking thread rather than inline.
 const INLINE_READ_BYTES: u64 = 64 * 1024;
 
+/// The disk that a file takes is a whole number of blocks of this size. Most kept reads are
+/// smaller than one block, so counting only their bytes would fill the disk many times over.
+const BLOCK_BYTES: u64 = 4096;
+
 /// The subfolder of `DiskCacheOptions::directory` that holds the files.
 const SUBFOLDER: &str = "quarry-disk-cache";
 
@@ -36,7 +41,7 @@ pub struct DiskCacheOptions {
    /// The folder in which the cache keeps its own subfolder, `quarry-disk-cache`. Only the
    /// subfolder is emptied when the cache starts, so a wrong folder loses no other files.
    pub directory: PathBuf,
-   /// The most bytes of files kept; past it, the least recently used are removed until the
+   /// The most bytes of disk that the files take; past it, the least recently used are removed until the
    /// rest fit in 90% of it.
    pub max_bytes: u64,
    /// The largest read kept; larger reads pass through.
@@ -73,9 +78,11 @@ struct Shared {
 }
 
 /// What a disk cache holds, for reporting.
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct DiskCacheStats {
    pub objects: usize,
+   /// The disk that the files take.
    pub bytes: u64,
 }
 
@@ -85,6 +92,11 @@ pub struct DiskCache {
 
 fn to_error(err: std::io::Error) -> QuarryError {
    QuarryError::Other(format!("disk cache: {err}"))
+}
+
+/// The disk that a file of `size` bytes takes.
+fn get_disk_bytes(size: u64) -> u64 {
+   size.div_ceil(BLOCK_BYTES) * BLOCK_BYTES
 }
 
 fn get_digest(key: &str, range: Option<ByteRange>) -> Digest32 {
@@ -151,7 +163,7 @@ impl Shared {
       let mut state = self.lock();
 
       if let Some(entry) = state.entries.remove(digest) {
-         state.bytes -= entry.size;
+         state.bytes -= get_disk_bytes(entry.size);
       }
    }
 
@@ -193,8 +205,10 @@ impl Shared {
 
       let tick = state.tick;
 
-      state.entries.insert(digest, Entry { size, last_used: tick });
-      state.bytes += size;
+      if let Some(replaced) = state.entries.insert(digest, Entry { size, last_used: tick }) {
+         state.bytes -= get_disk_bytes(replaced.size);
+      }
+      state.bytes += get_disk_bytes(size);
 
       if state.bytes <= self.options.max_bytes {
          return Vec::new();
@@ -212,7 +226,7 @@ impl Shared {
             break;
          }
          if let Some(entry) = state.entries.remove(&digest) {
-            state.bytes -= entry.size;
+            state.bytes -= get_disk_bytes(entry.size);
             victims.push(digest);
          }
       }
@@ -334,7 +348,7 @@ mod tests {
 
       inner.put_if_absent("k", body.clone(), &crate::formats::crc64nvme::crc64nvme_base64(&body)).await.unwrap();
 
-      let options = DiskCacheOptions { directory: root.join("cache"), max_bytes: 1000, max_object_bytes: 50 };
+      let options = DiskCacheOptions { directory: root.join("cache"), max_bytes: 10 * BLOCK_BYTES, max_object_bytes: 50 };
       let cache = DiskCache::new(inner, options).unwrap();
       let range = Some(ByteRange { offset: 10, length: 20 });
 
@@ -357,6 +371,21 @@ mod tests {
    }
 
    #[tokio::test]
+   async fn counts_a_read_kept_twice_once() {
+      let root = make_root();
+      let inner = Arc::new(FsBlobStore::with_sync(root.join("store"), false));
+      let cache = DiskCache::new(inner, DiskCacheOptions::new(root.join("cache"), 10 * BLOCK_BYTES)).unwrap();
+      let digest = get_digest("k", None);
+
+      // Many requests at the same time can each start to keep the same read.
+      cache.shared.add(digest, 40);
+      cache.shared.add(digest, 40);
+
+      assert_eq!((cache.get_stats().objects, cache.get_stats().bytes), (1, BLOCK_BYTES));
+      std::fs::remove_dir_all(&root).unwrap();
+   }
+
+   #[tokio::test]
    async fn removes_the_least_recently_used_past_the_bound() {
       let root = make_root();
       let inner = Arc::new(FsBlobStore::with_sync(root.join("store"), false));
@@ -367,7 +396,7 @@ mod tests {
          inner.put_if_absent(key, body.clone(), &crc).await.unwrap();
       }
 
-      let options = DiskCacheOptions { directory: root.join("cache"), max_bytes: 100, max_object_bytes: 50 };
+      let options = DiskCacheOptions { directory: root.join("cache"), max_bytes: 5 * BLOCK_BYTES / 2, max_object_bytes: 50 };
       let cache = DiskCache::new(inner, options).unwrap();
 
       for (key, objects) in [("a", 1), ("b", 2)] {
@@ -388,7 +417,7 @@ mod tests {
       let state = cache.shared.lock();
 
       assert!(state.entries.contains_key(&get_digest("a", None)) && !state.entries.contains_key(&get_digest("b", None)));
-      assert_eq!(state.bytes, 80);
+      assert_eq!(state.bytes, 2 * BLOCK_BYTES, "each file of 40 bytes takes a block");
       drop(state);
       std::fs::remove_dir_all(&root).unwrap();
    }

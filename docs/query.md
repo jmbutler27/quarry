@@ -207,7 +207,8 @@ uses it. A host wraps its serving tier in a `DiskCache` with these options:
 
    * `directory`: a folder, such as the ephemeral storage of the host. The disk cache
      keeps its files in a subfolder of its own, `quarry-disk-cache`.
-   * `max_bytes`: the most bytes that the disk cache keeps.
+   * `max_bytes`: the most disk that the files of the disk cache take. Each file takes a
+     whole number of 4 KiB blocks, and many reads are smaller than one block.
    * `max_object_bytes`: the largest read that the disk cache keeps (4 MiB by default).
 
 The disk cache works as follows:
