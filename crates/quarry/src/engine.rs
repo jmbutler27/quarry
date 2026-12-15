@@ -77,6 +77,9 @@ pub struct EngineOptions {
    /// bounds the builder's memory.
    pub max_segment_units: Option<u64>,
 
+   /// The most memory that the documents of one such segment take, by estimate.
+   pub max_segment_bytes: Option<u64>,
+
    /// How a rebuild runs (docs/builder.md#rebuild-modes).
    pub rebuild_mode: Option<RebuildMode>,
 
@@ -117,6 +120,7 @@ impl EngineOptions {
          random: None,
          host: None,
          max_segment_units: None,
+         max_segment_bytes: None,
          rebuild_mode: None,
          rebuild_budget_millis: None,
          index_heat: None,
@@ -278,6 +282,7 @@ pub struct Engine {
    random: Arc<dyn RandomSource>,
    host: Option<Arc<dyn BuilderHost>>,
    max_segment_units: Option<u64>,
+   max_segment_bytes: Option<u64>,
    rebuild_mode: Option<RebuildMode>,
    rebuild_budget_millis: Option<u64>,
    index_heat: Option<Arc<IndexHeat>>,
@@ -304,6 +309,7 @@ impl Engine {
          random: options.random.unwrap_or_else(|| Arc::new(SystemRandom)),
          host: options.host,
          max_segment_units: options.max_segment_units,
+         max_segment_bytes: options.max_segment_bytes,
          rebuild_mode: options.rebuild_mode,
          rebuild_budget_millis: options.rebuild_budget_millis,
          index_heat: options.index_heat,
@@ -479,6 +485,7 @@ impl Engine {
          host: self.host.clone(),
          has_one_tier: self.has_one_tier,
          max_segment_units: self.max_segment_units.map(|units| units as usize),
+         max_segment_bytes: self.max_segment_bytes.map(|bytes| bytes as usize),
          rebuild_mode: self.rebuild_mode,
          rebuild_budget_millis: self.rebuild_budget_millis.map(|millis| millis as i64),
          ..BuilderOptions::new(self.durable.clone(), self.serving.clone())

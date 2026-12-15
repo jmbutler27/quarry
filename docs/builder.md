@@ -852,7 +852,8 @@ pass 2   statistics: over the winning upserts that survive the delete versions, 
 pass 3   pair statistics (only when the schema has a pair variant): count each pair term's
             document frequency and each pair variant's lengths, using those common words
 pass 4   write: collect winning documents in order until they reach max_segment_units
-            units (documents plus children), write them as one base segment, and repeat
+            units (documents plus children) or max_segment_bytes of memory, write them as
+            one base segment, and repeat
 ```
 
    * **Survivors stream too.** The builder reads the survivors from the source rows of
@@ -866,15 +867,22 @@ pass 4   write: collect winning documents in order until they reach max_segment_
      its own largest score. Thus the score of the same document can differ from a
      one-segment build by up to the quantization step. Ranking statistics are unified.
      Quantization is per segment, as it already is between a base and its deltas.
-   * **The bound is a host setting.** `max_segment_units` is a builder option, not an
-     index setting, because it depends on the memory of the host and not on the index. A
-     builder with more memory writes fewer, larger segments of the same index. Units are
-     only an approximation of what a write holds. The memory of a write follows the token
-     occurrences and distinct terms of the segment. Thus a corpus of long passages, or a
-     corpus with a large vocabulary, needs a lower bound than a corpus of short passages
-     on the same host. The write keeps occurrences in a few flat arrays and keeps no
-     object per term. Thus a large vocabulary costs little more than the occurrences
-     themselves.
+   * **The bound is a host setting.** `max_segment_units` and `max_segment_bytes` are
+     builder options, not index settings, because they depend on the memory of the host
+     and not on the index. A builder with more memory writes fewer, larger segments of the
+     same index.
+   * **The bound on memory.** `max_segment_bytes` is an estimate of what the documents of
+     a slice take while the builder holds them: their tokens, stored fields, vectors, and
+     the rest. A slice ends when it reaches the limit, so the limit can be passed by one
+     document, and a document larger than the limit ends its slice. Units alone do not
+     bound the memory: with 50,000 units, the slices of one index took from 1.5 to 5.4 GB.
+   * **What a write takes.** In measurements of one real index, a write took about twice
+     `max_segment_bytes`, plus 0.2 GB: 1.2 to 1.4 GB with a limit of 512 MB, 2.2 to 2.4 GB
+     with 1,024 MB, and 3.8 to 4.0 GB with 2,048 MB. Keep some more free.
+   * **What the limit leaves out.** Each write holds the word counts of the whole index,
+     however small its slice: about 150 bytes for each distinct term. That is little for
+     text, and 3 GB for 20 million random identifiers. Do not index such identifiers as
+     text.
    * **Collisions restart the write.** A term-key collision found during the write of any
      segment restarts pass 4 with the next salt, because all the segments of an epoch
      share one salt. Passes 1 to 3 do not depend on the salt.
@@ -895,7 +903,7 @@ pass 4   write: collect winning documents in order until they reach max_segment_
 ### Rebuild modes
 
 A function host limits how long one invocation runs, and a rebuild of a large index takes
-longer than that limit. Each slice of `max_segment_units` units takes about the same time
+longer than that limit. Each slice takes at most about the same time
 to write, whatever the size of the index. Thus the time of a rebuild grows with its number
 of slices, and so does the time of a merge. A replace is how a rebuild is requested. The
 builder option `rebuild_mode` selects how the rebuild of a replace, and every merge, fits
@@ -933,7 +941,8 @@ scan        one task per 64 parts: list every operation's ID, version, kind, pos
                the survivors; a merge has no scan
 plan        once every scan is stored: pick each document's winning upsert (the version
                rule, then the delete versions), and cut slices where the running unit
-               count reaches max_segment_units, in part and operation order; for a
+               count reaches max_segment_units, or the running memory reaches
+               max_segment_bytes, in part and operation order; for a
                merge, once every statistics task is stored, cut every live document,
                in segment and ordinal order
 statistics  one task per 64 parts, and per segment's survivors: count the range's winning
@@ -1017,9 +1026,9 @@ with create with confirmation:
 
 | Output | Contents |
 | --- | --- |
-| Scan | One array per operation in the range, in part and operation order: `[id, version, isUpsert, part, index, units]`, with `version` as a decimal string, `part` and `index` the operation's part number and zero-based line, and `units` the upsert's document plus its children (0 for a delete). A survivor task lists its segment's survivors the same way, as upserts in ordinal order, with `part` the number of parts plus 1 plus the segment's position and `index` the survivor's segment-local ordinal, so survivors sort after every operation, segment by segment |
+| Scan | One array per operation in the range, in part and operation order: `[id, version, isUpsert, part, index, units]`, with `version` as a decimal string, `part` and `index` the operation's part number and zero-based line, and `units` the upsert's document plus its children (0 for a delete). A survivor task lists its segment's survivors the same way, as upserts in ordinal order, with `part` the number of parts plus 1 plus the segment's position and `index` the survivor's segment-local ordinal, so survivors sort after every operation, segment by segment. `bytes` has the estimated memory of the document of each operation, in the same order |
 | Plan | `documentCount`, the winning documents; `winners`, each part number's winning line indexes, ascending, empty for a merge, whose every live document wins; and `slices`, each with `ordBase` and the `[part, index]` positions `start` (first winner) and `end` (after the last), a merge's segment at position *i* standing as part *i* + 1 and its documents' ordinals as indexes |
-| Statistics, pairs | The range's corpus counts: document and child counts, each text variant's total length and non-empty units, and each term's document frequency (pair terms only, for pairs); for a merge's statistics, also `live`, each live document of the segment as `[ordinal, units]`, in ordinal order |
+| Statistics, pairs | The range's corpus counts: document and child counts, each text variant's total length and non-empty units, and each term's document frequency (pair terms only, for pairs); for a merge's statistics, also `live`, each live document of the segment as `[ordinal, units]`, in ordinal order, and `liveBytes`, their estimated memory |
 | Pair words | The common words of each pair variant, keyed by field variant, each list sorted |
 | Counts | The sum of every statistics and pairs output, in the same form |
 | Write | `{ "collision": true }` when the slice found a term-key collision at that salt; otherwise `collision` false, `entry`, the segment entry, `keys`, every object key the segment wrote, and `termKeyCollisions` |
@@ -1028,7 +1037,8 @@ with create with confirmation:
 
 The plan selects winners by the version rule over every scan output, in part and index
 order. Then it drops the winners that the delete versions remove. Then it cuts slices
-where the running unit count reaches `max_segment_units`. A single-invocation rebuild puts
+where the running unit count reaches `max_segment_units`, or the running memory reaches
+`max_segment_bytes`. A single-invocation rebuild puts
 its documents in the same order, and for that reason every mode builds the same segments.
 Job outputs are internal to the builder. The implementation that started a job always
 resumes it, so the exact JSON of the outputs is not part of the index format.
@@ -1145,7 +1155,8 @@ starts a new job on the newest epoch.
 
 #### Options
 
-`rebuild_mode`, `rebuild_budget_millis`, and `max_segment_units` are builder options. The
+`rebuild_mode`, `rebuild_budget_millis`, `max_segment_units`, and `max_segment_bytes` are
+builder options. The
 host sets them. They are not index settings:
 
 | Option | Default | Meaning |
@@ -1153,6 +1164,7 @@ host sets them. They are not index settings:
 | `rebuild_mode` | `single` | How a rebuild fits the host (the table above) |
 | `rebuild_budget_millis` | The host's remaining time when the invocation starts, minus 300,000; unlimited on a host with no time limit | How long a coordinator keeps starting tasks. The reserve covers the longest task, a slice's write, so the invocation ends within its host's limit |
 | `max_segment_units` | 500,000 | The units (documents plus children) a write holds before it cuts a segment ([bounded memory](#bounded-memory)) |
+| `max_segment_bytes` | None | The estimated memory of the documents that a write holds before it cuts a segment ([bounded memory](#bounded-memory)). A job that an earlier version began is cut by units only |
 
 ## Merging
 

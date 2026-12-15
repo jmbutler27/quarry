@@ -26,6 +26,7 @@ impl TaskHost {
 
       let options = EngineOptions {
          max_segment_units: settings.max_segment_units,
+         max_segment_bytes: settings.max_segment_bytes,
          has_one_tier: settings.has_one_bucket,
          ..EngineOptions::new(durable, serving)
       };

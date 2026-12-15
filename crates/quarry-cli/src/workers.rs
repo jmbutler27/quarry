@@ -29,6 +29,10 @@ pub fn child_arguments(storage: &StorageArgs, build: &BuildArgs) -> Vec<String> 
       arguments.extend(["--max-segment-units".to_string(), units.to_string()]);
    }
 
+   if let Some(mb) = build.max_segment_mb {
+      arguments.extend(["--max-segment-mb".to_string(), mb.to_string()]);
+   }
+
    arguments
 }
 
@@ -87,6 +91,7 @@ mod tests {
          rebuild_mode: ModeArg::Parallel,
          rebuild_budget_seconds: 600,
          max_segment_units: Some(1000),
+         max_segment_mb: Some(512),
          rebuild_workers: Some(4),
       };
 
@@ -102,7 +107,9 @@ mod tests {
             "--allow-bucket",
             "dev-durable,dev-serving",
             "--max-segment-units",
-            "1000"
+            "1000",
+            "--max-segment-mb",
+            "512"
          ]
       );
    }
@@ -116,8 +123,13 @@ mod tests {
          one_bucket: true,
          allowed_buckets: vec!["dev".to_string()],
       };
-      let build =
-         BuildArgs { rebuild_mode: ModeArg::Parallel, rebuild_budget_seconds: 600, max_segment_units: None, rebuild_workers: Some(2) };
+      let build = BuildArgs {
+         rebuild_mode: ModeArg::Parallel,
+         rebuild_budget_seconds: 600,
+         max_segment_units: None,
+         max_segment_mb: None,
+         rebuild_workers: Some(2),
+      };
 
       assert_eq!(child_arguments(&storage, &build), ["--data", "data", "--durable-bucket", "dev", "--one-bucket", "--allow-bucket", "dev"]);
    }

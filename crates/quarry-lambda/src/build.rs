@@ -48,6 +48,7 @@ pub struct BuildHost {
    invoker: Option<Arc<dyn TaskInvoker>>,
    max_tasks: usize,
    max_segment_units: Option<u64>,
+   max_segment_bytes: Option<u64>,
    has_one_bucket: bool,
 }
 
@@ -77,6 +78,7 @@ impl BuildHost {
          invoker,
          max_tasks: settings.max_tasks_in_flight,
          max_segment_units: settings.max_segment_units,
+         max_segment_bytes: settings.max_segment_bytes,
          has_one_bucket: settings.has_one_bucket,
       }
    }
@@ -104,6 +106,7 @@ impl BuildHost {
          host: Some(host),
          rebuild_mode: Some(RebuildMode::Parallel),
          max_segment_units: self.max_segment_units,
+         max_segment_bytes: self.max_segment_bytes,
          has_one_tier: self.has_one_bucket,
          ..EngineOptions::new(self.durable.clone(), self.serving.clone())
       });

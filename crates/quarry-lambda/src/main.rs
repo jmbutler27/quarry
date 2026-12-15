@@ -10,7 +10,7 @@
 //!
 //! Every other host reads `DURABLE_BUCKET`, `SERVING_BUCKET`, `ONE_BUCKET` (which makes the durable
 //! bucket the serving tier too), `THREADS`, `MAX_SOCKETS`, and
-//! `CACHE_MB`; the build and task hosts also read `MAX_SEGMENT_UNITS`; the query host also reads `REPLICA_MB`, `REPLICA_STREAMS`,
+//! `CACHE_MB`; the build and task hosts also read `MAX_SEGMENT_UNITS` and `MAX_SEGMENT_MB`; the query host also reads `REPLICA_MB`, `REPLICA_STREAMS`,
 //! `READ_ONLY_SERVING` (which makes the serving tier's sessions read-only),
 //! `REPLICA_MIN_QUERIES`, `DISK_CACHE_MB`, `HOT_INDEXES` (which turns on query counts
 //! per index), `WARM_INDEXES` (indexes to copy to the replica as an environment starts,
@@ -56,7 +56,12 @@ pub struct Settings {
    pub warm_indexes: Vec<String>,
    pub warm_after: std::time::Duration,
    pub max_segment_units: Option<u64>,
+   pub max_segment_bytes: Option<u64>,
 }
+
+/// What the documents of one segment can take in memory. A write takes about twice that, and
+/// a function has at most 10 GB.
+const DEFAULT_MAX_SEGMENT_BYTES: u64 = 3072 * 1024 * 1024;
 
 pub fn env_opt<T: std::str::FromStr>(name: &str) -> Option<T> {
    std::env::var(name).ok().and_then(|value| value.parse().ok())
@@ -150,6 +155,7 @@ fn read_settings() -> Result<Settings, Error> {
       warm_indexes: env_list("WARM_INDEXES"),
       warm_after: std::time::Duration::from_millis(env_or("WARM_AFTER_MS", 5000)),
       max_segment_units: env_opt::<u64>("MAX_SEGMENT_UNITS").filter(|units| *units > 0),
+      max_segment_bytes: env_mb("MAX_SEGMENT_MB").filter(|bytes| *bytes > 0).or(Some(DEFAULT_MAX_SEGMENT_BYTES)),
    })
 }
 

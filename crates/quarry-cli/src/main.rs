@@ -72,6 +72,10 @@ struct BuildArgs {
    #[arg(long, global = true)]
    max_segment_units: Option<u64>,
 
+   /// MiB that the documents of one segment can take in memory while it is written
+   #[arg(long, global = true, value_parser = clap::value_parser!(u64).range(1..))]
+   max_segment_mb: Option<u64>,
+
    /// With --rebuild-mode parallel, run stored rebuild tasks in this many child processes
    #[arg(long, global = true)]
    rebuild_workers: Option<usize>,
@@ -213,6 +217,7 @@ fn make_engine(stores: &Stores, args: &BuildArgs, host: Option<Arc<dyn BuilderHo
    Engine::new(EngineOptions {
       host,
       max_segment_units: args.max_segment_units,
+      max_segment_bytes: args.max_segment_mb.map(|mb| mb * 1024 * 1024),
       rebuild_mode: Some(to_rebuild_mode(args.rebuild_mode)),
       rebuild_budget_millis: Some(args.rebuild_budget_seconds * 1000),
       has_one_tier: stores.has_one_tier,

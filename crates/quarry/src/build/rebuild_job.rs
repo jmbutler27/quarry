@@ -29,6 +29,7 @@ use crate::build::delta::{
    parse_fetched_part, reject_record, store_segment_files, to_filter_delete, write_delete_versions, write_delta_segment, write_tombstones,
    DeltaContent, DeltaCounts, ParentEpoch, PendingTransaction, Rejection, LOOKUP_BATCH,
 };
+use crate::build::document_memory::get_document_bytes;
 use crate::build::log::{get_index_prefix, list_all};
 use crate::build::merge::{add_shared_dictionary, for_each_live_document};
 use crate::build::quarantine::{REASON_BUILD_FAILURE, REASON_EMPTYING_REPLACE};
@@ -249,6 +250,11 @@ struct ScanOutput {
    attempt: u32,
    operations: Vec<ScannedOperation>,
 
+   /// The estimated memory of each operation's document, in the order of `operations`. Empty
+   /// in the output of a version that did not know it.
+   #[serde(default, skip_serializing_if = "Vec::is_empty")]
+   bytes: Vec<usize>,
+
    /// Upserts the remembered filter deletes make stale.
    filtered: u64,
 
@@ -267,6 +273,30 @@ struct CountOutput {
    /// input, since a merge has no scan.
    #[serde(default, skip_serializing_if = "Vec::is_empty")]
    live: Vec<(u32, u32)>,
+
+   /// The estimated memory of each of those documents, as in a scan's output.
+   #[serde(default, skip_serializing_if = "Vec::is_empty")]
+   live_bytes: Vec<usize>,
+}
+
+/// A document that a write task will hold: its part, its index there, and its size.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct Kept {
+   part: usize,
+   index: usize,
+   units: usize,
+   bytes: usize,
+}
+
+impl ScanOutput {
+   fn add(&mut self, operation: ScannedOperation, bytes: usize) {
+      self.operations.push(operation);
+      self.bytes.push(bytes);
+   }
+
+   fn into_sized(self) -> impl Iterator<Item = (ScannedOperation, usize)> {
+      self.operations.into_iter().zip(self.bytes.into_iter().chain(std::iter::repeat(0)))
+   }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -838,10 +868,10 @@ impl<'a> RebuildJob<'a> {
                         if is_removed_by_remembered_filter(deletes, &document, version) {
                            output.filtered += 1;
                         } else {
-                           output.operations.push((id, version, true, part, position, get_units(&document)));
+                           output.add((id, version, true, part, position, get_units(&document)), get_document_bytes(&document));
                         }
                      }
-                     ParsedOperation::Delete { id, version, .. } => output.operations.push((id, version, false, part, position, 0)),
+                     ParsedOperation::Delete { id, version, .. } => output.add((id, version, false, part, position, 0), 0),
                   }
                }
 
@@ -874,7 +904,10 @@ impl<'a> RebuildJob<'a> {
             return Ok(());
          }
 
-         output.operations.push((document.id.clone(), document.version, true, part, ordinal as usize, get_units(&document)));
+         output.add(
+            (document.id.clone(), document.version, true, part, ordinal as usize, get_units(&document)),
+            get_document_bytes(&document),
+         );
          Ok(())
       };
 
@@ -930,7 +963,7 @@ impl<'a> RebuildJob<'a> {
    /// replace's ID deletes removes it (a survivor wins a tie, since an upsert applies
    /// only above the stored version), then the remembered ID deletes.
    fn plan_replace(&self, scans: Vec<ScanOutput>) -> RebuildPlan {
-      let mut best: HashMap<String, (u64, usize, usize, usize)> = HashMap::new();
+      let mut best: HashMap<String, (u64, Kept)> = HashMap::new();
       let mut deletes: IndexMap<String, u64> = IndexMap::new();
       let mut plan = RebuildPlan { deleted_at: self.ctx.clock.now(), ..RebuildPlan::default() };
       let mut part_upserts = 0u64;
@@ -941,13 +974,13 @@ impl<'a> RebuildJob<'a> {
 
          plan.stale += scan.filtered;
          plan.operations += scan.filtered;
-         plan.dropped.extend(scan.dropped);
+         plan.dropped.extend(scan.dropped.iter().cloned());
 
          if !is_survivor_scan {
             part_filtered += scan.filtered;
          }
 
-         for (id, version, is_upsert, part, index, units) in scan.operations {
+         for ((id, version, is_upsert, part, index, units), bytes) in scan.into_sized() {
             if !is_survivor_scan {
                plan.operations += 1;
             }
@@ -970,16 +1003,16 @@ impl<'a> RebuildJob<'a> {
             }
 
             if best.get(&id).is_none_or(|winner| version >= winner.0) {
-               best.insert(id, (version, part, index, units));
+               best.insert(id, (version, Kept { part, index, units, bytes }));
             }
          }
       }
 
       let remembered = self.get_delete_versions();
-      let mut kept: Vec<(usize, usize, usize)> = best
+      let mut kept: Vec<Kept> = best
          .into_iter()
          .filter(|(id, winner)| remembered.find(id).is_none_or(|deleted| winner.0 > deleted.version))
-         .map(|(_, (_, part, index, units))| (part, index, units))
+         .map(|(_, (_, kept))| kept)
          .collect();
 
       // Versions on the wrong scale, such as source versions below a remembered replace
@@ -990,7 +1023,7 @@ impl<'a> RebuildJob<'a> {
 
       kept.sort_unstable();
 
-      let kept_parts = kept.iter().filter(|(part, _, _)| *part <= self.parts).count() as u64;
+      let kept_parts = kept.iter().filter(|kept| kept.part <= self.parts).count() as u64;
 
       plan.stale += part_upserts - kept_parts;
       plan.deletes = deletes.into_iter().collect();
@@ -1003,7 +1036,7 @@ impl<'a> RebuildJob<'a> {
    /// copies and of the transaction's filter deletes, and the recorded deletes.
    async fn plan_changes(&self, scans: Vec<ScanOutput>) -> Result<RebuildPlan> {
       let parent = self.get_parent()?;
-      let mut winners: IndexMap<String, ScannedOperation> = IndexMap::new();
+      let mut winners: IndexMap<String, (ScannedOperation, usize)> = IndexMap::new();
       let mut plan = RebuildPlan { deleted_at: self.ctx.clock.now(), ..RebuildPlan::default() };
       let mut tombstones: BTreeMap<usize, BTreeSet<u32>> = BTreeMap::new();
       let mut kept = Vec::new();
@@ -1012,30 +1045,30 @@ impl<'a> RebuildJob<'a> {
          plan.stale += scan.filtered;
          plan.operations += scan.filtered;
 
-         for operation in scan.operations {
+         for (operation, bytes) in scan.into_sized() {
             plan.operations += 1;
             plan.delete_operations += u64::from(!operation.2);
 
             let is_better =
-               winners.get(&operation.0).is_none_or(|current| is_better_operation(operation.1, !operation.2, current.1, !current.2));
+               winners.get(&operation.0).is_none_or(|(current, _)| is_better_operation(operation.1, !operation.2, current.1, !current.2));
 
             if is_better {
-               winners.insert(operation.0.clone(), operation);
+               winners.insert(operation.0.clone(), (operation, bytes));
             }
          }
       }
 
       plan.stale += (plan.operations - plan.stale) - winners.len() as u64;
 
-      let mut ordered: Vec<ScannedOperation> = winners.into_values().collect();
+      let mut ordered: Vec<(ScannedOperation, usize)> = winners.into_values().collect();
 
-      ordered.sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
+      ordered.sort_by(|(a, _), (b, _)| a.0.as_bytes().cmp(b.0.as_bytes()));
 
       for batch in ordered.chunks(LOOKUP_BATCH) {
-         let ids: Vec<&str> = batch.iter().map(|operation| operation.0.as_str()).collect();
+         let ids: Vec<&str> = batch.iter().map(|(operation, _)| operation.0.as_str()).collect();
          let found = parent.get_stored_many(&ids).await?;
 
-         for ((id, version, is_upsert, part, index, units), (live, stored)) in batch.iter().cloned().zip(found) {
+         for (((id, version, is_upsert, part, index, units), bytes), (live, stored)) in batch.iter().cloned().zip(found) {
             if stored.is_some_and(|stored| version <= stored) {
                plan.stale += 1;
                continue;
@@ -1046,7 +1079,7 @@ impl<'a> RebuildJob<'a> {
             }
 
             if is_upsert {
-               kept.push((part, index, units));
+               kept.push(Kept { part, index, units, bytes });
             } else {
                plan.deletes.push((id, version));
             }
@@ -1072,7 +1105,9 @@ impl<'a> RebuildJob<'a> {
             self.outputs.read::<CountOutput>(&key).await?.ok_or_else(|| QuarryError::Other(format!("the merge has no output {key}")))?;
          let (part, _) = self.get_unit_parts(index);
 
-         kept.extend(output.live.into_iter().map(|(ordinal, units)| (part, ordinal as usize, units as usize)));
+         let sized = output.live.into_iter().zip(output.live_bytes.into_iter().chain(std::iter::repeat(0)));
+
+         kept.extend(sized.map(|((ordinal, units), bytes)| Kept { part, index: ordinal as usize, units: units as usize, bytes }));
       }
 
       self.plan_slices(&mut plan, &kept);
@@ -1083,26 +1118,30 @@ impl<'a> RebuildJob<'a> {
    }
 
    /// Cut the kept upserts, in part and operation order, into slices wherever the
-   /// running unit count reaches `maxSegmentUnits`. A replace or a merge always writes at
+   /// running unit count reaches `maxSegmentUnits`, or the running memory of the documents
+   /// reaches `maxSegmentBytes`. A replace or a merge always writes at
    /// least one base segment; a transaction over the caps writes none when it upserts
    /// nothing.
-   fn plan_slices(&self, plan: &mut RebuildPlan, kept: &[(usize, usize, usize)]) {
+   fn plan_slices(&self, plan: &mut RebuildPlan, kept: &[Kept]) {
       let last = self.get_last_position();
-      let mut units = 0;
+      let (mut units, mut bytes) = (0, 0);
       let mut ord_base = 0u32;
       let mut start: Option<(usize, usize)> = None;
 
-      for (position, &(part, index, winner_units)) in kept.iter().enumerate() {
+      for (position, document) in kept.iter().enumerate() {
+         let (part, index) = (document.part, document.index);
+
          plan.winners.entry(part).or_default().push(index);
          start = start.or(Some((part, index)));
-         units += winner_units;
+         units += document.units;
+         bytes += document.bytes;
 
-         if units >= self.ctx.max_segment_units {
-            let end = kept.get(position + 1).map_or(last, |next| (next.0, next.1));
+         if units >= self.ctx.max_segment_units || bytes >= self.ctx.max_segment_bytes {
+            let end = kept.get(position + 1).map_or(last, |next| (next.part, next.index));
 
             plan.slices.push(SlicePlan { ord_base, start: start.take().unwrap(), end });
             ord_base = (position + 1) as u32;
-            units = 0;
+            (units, bytes) = (0, 0);
          }
       }
 
@@ -1217,11 +1256,13 @@ impl<'a> RebuildJob<'a> {
       let schema = self.schema;
       let mut counter = CorpusCounter::new(schema);
       let mut live = Vec::new();
+      let mut live_bytes = Vec::new();
       let is_listing_live = self.kind == JobKind::Merge && stage == RebuildStage::Statistics;
       let pair_words = if stage == RebuildStage::Pairs { Some(self.get_pair_words().await?) } else { None };
       let mut visit = |document: SegmentDocument, (_, ordinal): (usize, usize)| {
          if is_listing_live {
             live.push((ordinal as u32, get_units(&document) as u32));
+            live_bytes.push(get_document_bytes(&document));
          }
 
          match pair_words {
@@ -1238,7 +1279,7 @@ impl<'a> RebuildJob<'a> {
          _ => self.for_each_winner(first, last, |_| true, &mut visit).await?,
       }
 
-      let output = CountOutput { attempt, counts: counter.to_state(), live };
+      let output = CountOutput { attempt, counts: counter.to_state(), live, live_bytes };
 
       self.outputs.store(&self.get_key(stage, index, None), &output).await
    }
@@ -1892,6 +1933,7 @@ mod tests {
                settings: &self.settings,
                schema: None,
                max_segment_units: UNITS,
+               max_segment_bytes: usize::MAX,
                rebuild_mode: mode,
                rebuild_budget_millis: budget,
                host,

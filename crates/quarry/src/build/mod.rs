@@ -3,6 +3,7 @@ pub mod claims;
 pub mod corpus_counter;
 pub mod delete_versions;
 pub mod delta;
+pub mod document_memory;
 pub mod impacts;
 pub mod log;
 pub mod merge;

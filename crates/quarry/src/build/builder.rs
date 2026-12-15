@@ -82,6 +82,9 @@ pub use crate::build::quarantine::Rejection;
 /// Default bound on one base segment's units (docs/builder.md#bounded-memory).
 pub const DEFAULT_MAX_SEGMENT_UNITS: usize = 500_000;
 
+/// Without a limit of memory, only the units bound a segment.
+pub const DEFAULT_MAX_SEGMENT_BYTES: usize = usize::MAX;
+
 const DAY_MILLIS: f64 = 24.0 * 3_600_000.0;
 pub const DEFAULT_REBUILD_BUDGET_MILLIS: i64 = 600_000;
 
@@ -149,6 +152,9 @@ pub struct JobContext<'a> {
    /// against: a replace's own, or epoch N's.
    pub schema: Option<&'a IndexSchema>,
    pub max_segment_units: usize,
+
+   /// The most memory that the documents of one slice take, by estimate.
+   pub max_segment_bytes: usize,
    pub rebuild_mode: RebuildMode,
    pub rebuild_budget_millis: i64,
    pub host: &'a dyn BuilderHost,
@@ -630,6 +636,10 @@ pub struct BuilderOptions {
    /// transaction over the caps holds, which bounds the builder's memory.
    pub max_segment_units: Option<usize>,
 
+   /// The most memory that the documents of one such segment take, by estimate. The document
+   /// that reaches it is the last one of its segment, so a segment can be larger by one.
+   pub max_segment_bytes: Option<usize>,
+
    /// How a rebuild runs (docs/builder.md#rebuild-modes); default `single`.
    pub rebuild_mode: Option<RebuildMode>,
 
@@ -651,6 +661,7 @@ impl BuilderOptions {
          host: None,
          has_one_tier: false,
          max_segment_units: None,
+         max_segment_bytes: None,
          rebuild_mode: None,
          rebuild_budget_millis: None,
          builder_id: None,
@@ -722,6 +733,7 @@ pub struct Builder {
    builder_id: String,
    has_one_tier: bool,
    max_segment_units: usize,
+   max_segment_bytes: usize,
    rebuild_mode: RebuildMode,
    rebuild_budget_millis: i64,
 }
@@ -745,6 +757,7 @@ impl Builder {
          host: options.host.unwrap_or_else(|| Arc::new(UnlimitedHost)),
          builder_id,
          max_segment_units: options.max_segment_units.unwrap_or(DEFAULT_MAX_SEGMENT_UNITS),
+         max_segment_bytes: options.max_segment_bytes.unwrap_or(DEFAULT_MAX_SEGMENT_BYTES),
          rebuild_mode: options.rebuild_mode.unwrap_or_default(),
          rebuild_budget_millis: options.rebuild_budget_millis.unwrap_or(DEFAULT_REBUILD_BUDGET_MILLIS),
       }
@@ -876,6 +889,7 @@ impl Builder {
          settings,
          schema,
          max_segment_units: self.max_segment_units,
+         max_segment_bytes: self.max_segment_bytes,
          rebuild_mode: self.rebuild_mode,
          rebuild_budget_millis: self.rebuild_budget_millis,
          host: self.host.as_ref(),
@@ -2586,6 +2600,98 @@ mod tests {
 
       assert_eq!(harness.newest().await.manifest.segments.len(), 4);
       (harness, "indexes/news/rebuilds/merge/000000000004/".to_string())
+   }
+
+   /// Load documents of these many tokens each, and build them in slices of at most
+   /// `max_bytes`. Returns the documents of each base segment.
+   async fn build_sized(sizes: &[usize], max_bytes: usize, mode: RebuildMode, is_old_output: bool) -> (Harness, Vec<u32>) {
+      let harness = Harness::new();
+      let schema = parse_index_schema(schema_json()).unwrap();
+      let mut replace = harness.producer.begin_replace("news", Some(schema), None).await.unwrap();
+
+      for (index, size) in sizes.iter().enumerate() {
+         let mut document = document(&format!("d{index:02}"), "c-1");
+         let tokens = [("exact".to_string(), vec!["harbor".into(); *size])].into();
+
+         document.fields.insert("title".to_string(), FieldValue::Tokens(tokens));
+         replace.upsert(&document, None).unwrap();
+      }
+
+      let commit = replace.commit().await.unwrap();
+      let build = |budget: i64| {
+         Builder::new(BuilderOptions {
+            clock: Some(harness.clock.clone()),
+            max_segment_units: Some(6),
+            max_segment_bytes: Some(max_bytes),
+            rebuild_mode: Some(mode),
+            rebuild_budget_millis: Some(budget),
+            ..BuilderOptions::new(harness.durable.clone(), harness.serving.clone())
+         })
+      };
+
+      if is_old_output {
+         // The scan of a version that did not know the sizes.
+         build(0).build("news").await.unwrap();
+
+         let folder = format!("{}{:012}/", get_job_folder("news", commit.as_str()), 0);
+         let key = format!("{folder}scan/000000.json");
+         let mut scan: Value = serde_json::from_slice(&harness.durable.get(&key, None).await.unwrap()).unwrap();
+
+         assert!(scan.as_object_mut().unwrap().remove("bytes").is_some());
+         harness.durable.delete(&key).await.unwrap();
+         harness.durable.delete(&format!("{folder}plan.json")).await.unwrap();
+         create_with_confirmation(harness.durable.as_ref(), &key, Bytes::from(scan.to_string())).await.unwrap();
+      }
+
+      build(i64::MAX).build("news").await.unwrap();
+
+      let counts = harness.newest().await.manifest.segments.iter().map(|segment| segment.doc_count).collect();
+
+      (harness, counts)
+   }
+
+   #[tokio::test]
+   async fn a_slice_ends_at_its_units_or_at_its_memory() {
+      // Each long document takes about 64 KB: 2,000 positions of 24 bytes, and a block for
+      // each token.
+      let sizes = [2000, 2000, 2000, 1, 1, 1, 1, 1, 1, 1, 20_000, 1];
+      let limit = 120_000;
+
+      for mode in [RebuildMode::Single, RebuildMode::Serial, RebuildMode::Parallel] {
+         // Two long ones fill a slice. The third and five short ones reach 6 units. A
+         // document larger than the limit ends its slice, and the next has the rest.
+         assert_eq!(build_sized(&sizes, limit, mode, false).await.1, [2, 6, 3, 1], "{mode:?}");
+      }
+
+      assert_eq!(build_sized(&sizes, usize::MAX, RebuildMode::Serial, false).await.1, [6, 6], "no limit of memory");
+      assert_eq!(build_sized(&sizes, limit, RebuildMode::Serial, true).await.1, [6, 6], "a job of an older version ends as it began");
+   }
+
+   #[tokio::test]
+   async fn a_merge_cuts_by_memory_too() {
+      let (harness, counts) = build_sized(&[2000; 6], usize::MAX, RebuildMode::Single, false).await;
+
+      assert_eq!(counts, [6]);
+      harness.clock.advance(1_000);
+      harness.write(&[("new", "c-1")], &[]).await;
+      harness.builder("build-f", Arc::new(FunctionHost::default())).build("news").await.unwrap();
+      harness.clock.advance(1_000);
+
+      let mut settings = harness.producer.begin("news").await.unwrap();
+
+      settings.set_settings(&[("mergeDeltaBytesRatio".to_string(), 0.05)].into_iter().collect()).unwrap();
+      settings.commit().await.unwrap();
+
+      let builder = Builder::new(BuilderOptions {
+         clock: Some(harness.clock.clone()),
+         max_segment_bytes: Some(120_000),
+         ..BuilderOptions::new(harness.durable.clone(), harness.serving.clone())
+      });
+      let records = builder.build("news").await.unwrap();
+      let newest = harness.newest().await;
+
+      assert!(records.iter().any(|record| record.kind == Some(EpochKind::Merge)), "{records:?}");
+      assert_eq!(newest.manifest.segments.iter().map(|segment| segment.doc_count).collect::<Vec<_>>(), [2, 2, 2, 1]);
    }
 
    #[tokio::test]
