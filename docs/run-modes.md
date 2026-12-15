@@ -458,9 +458,9 @@ The `quarry-node` crate is a host for Node.js programs: the npm package
 `@silvermine/quarry`. One `Quarry` object holds one engine and one producer. It gives a
 JavaScript program the producer API and the `search`, `suggest`, `get`, `build`, and `gc`
 entry points in the program's own process. The package also contains the `bootstrap` of
-the Lambda hosts for Linux x64. The [binding's README](../crates/quarry-node/README.md)
-describes its options and how to build it. [Quarry on AWS Lambda](lambda.md) tells how a
-function uses it.
+the Lambda hosts for Linux x64, and the [search server](server.md) for Linux arm64. The
+[binding's README](../crates/quarry-node/README.md) describes its options and how to build
+it. [Quarry on AWS Lambda](lambda.md) tells how a function uses it.
 
 ## The safety allow list
 

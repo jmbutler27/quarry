@@ -7,9 +7,9 @@ import { fileURLToPath } from 'node:url';
 
 const PACKAGE = join(dirname(fileURLToPath(import.meta.url)), '..'),
       WORKSPACE = join(PACKAGE, '../..'),
-      BINARIES = [ 'quarry-node.darwin-arm64.node', 'quarry-node.linux-x64-gnu.node', 'lambda/bootstrap' ],
+      BINARIES = [ 'quarry-node.darwin-arm64.node', 'quarry-node.linux-x64-gnu.node', 'lambda/bootstrap', 'server/quarry-server' ],
       // The crates that the binaries are built from.
-      SOURCE_CRATES = [ 'quarry', 'quarry-node', 'quarry-lambda', 'quarry-after-response' ];
+      SOURCE_CRATES = [ 'quarry', 'quarry-node', 'quarry-lambda', 'quarry-server', 'quarry-after-response' ];
 
 function listSourceFiles() {
    const manifests = [ 'Cargo.toml', 'Cargo.lock' ].map((name) => { return join(WORKSPACE, name); });

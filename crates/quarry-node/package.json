@@ -8,7 +8,8 @@
       "index.js",
       "index.d.ts",
       "*.node",
-      "lambda/bootstrap"
+      "lambda/bootstrap",
+      "server/quarry-server"
    ],
    "scripts": {
       "build": "node scripts/build.mjs",

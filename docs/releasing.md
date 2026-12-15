@@ -8,7 +8,7 @@ A release of Quarry is one version number, one Git tag, and two packages:
 | `@silvermine/quarry` | [npm][package] | The Node.js binding, `crates/quarry-node`, with its binaries |
 
 The other crates of the workspace are not published. The npm package contains the Lambda
-hosts, so a deployment does not need a crate for them.
+hosts and the [search server](server.md), so a deployment does not need a crate for them.
 
 **A release cannot be undone.** crates.io lets you yank a version but never delete it or
 use its number again, and npm lets you remove a version only for a short time.
@@ -26,7 +26,8 @@ When a tag `v*.*.*` is pushed, the [Publish workflow][publish] does these steps:
    1. On macOS arm64, it makes sure that the tag agrees with the release files. Then it
       builds the binaries with `npm run build -- --linux` and tests the binding.
    2. On Linux x64, it makes sure that the Linux binaries need glibc 2.28 or earlier, and
-      tests the binding.
+      tests the binding. On Linux arm64, it starts the search server in a container of
+      Amazon Linux 2023.
    3. It publishes the crate and the npm package, with trusted publishing. A version with
       a prerelease part, such as `1.0.0-rc.0`, gets the npm dist-tag `next`.
    4. It creates the GitHub release, with the version's entries from `CHANGELOG.md`.
@@ -109,13 +110,15 @@ Do this only when the Publish workflow cannot publish a release. Do steps 1 to 5
       ```
 
    3. **Build and check the npm package.** Read the list of files that `npm pack` prints:
-      it must contain two `.node` files and `lambda/bootstrap`.
+      it must contain two `.node` files, `lambda/bootstrap`, and `server/quarry-server`.
+      The last command needs Docker.
 
       ```bash
       cd crates/quarry-node
       npm run build -- --linux
       npm test
       npm pack --dry-run
+      ../quarry-server/scripts/check-binary.sh server/quarry-server
       ```
 
    4. **Publish the packages.** npm asks for your one-time password.

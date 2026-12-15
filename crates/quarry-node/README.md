@@ -1,11 +1,12 @@
 # quarry-node
 
 A Node.js binding for Quarry: the npm package `@silvermine/quarry`. It gives a JavaScript
-or TypeScript host the [producer API][producer-api] and the
-engine's [entry points][hosts]. The package also contains
-`lambda/bootstrap`, the [Lambda hosts][lambda-hosts] built for
-Linux x64, so one package supplies a deployment's Node.js functions and its build and task
-functions.
+or TypeScript host the [producer API][producer-api] and the engine's
+[entry points][hosts]. The package also contains `lambda/bootstrap`, the
+[Lambda hosts][lambda-hosts] built for Linux x64, and `server/quarry-server`, the
+[search server][search-server] built for Linux arm64. Thus one package supplies a
+deployment's Node.js functions, its build and task functions, and the program of its
+search containers.
 
 ```bash
 cd crates/quarry-node
@@ -15,12 +16,13 @@ npm pack
 ```
 
 `npm run build` builds the binding for this machine. With `--linux`, it also builds the
-binding and `lambda/bootstrap` for Linux x64 with `cargo zigbuild`. Install `zig` and
-`cargo-zigbuild` first, and add the Rust target `x86_64-unknown-linux-gnu`. The package
-contains one `.node` file for each platform, and `index.js` loads the file for the
-platform it runs on: macOS on arm64, or Linux on x64 with glibc 2.28 or later. Git ignores
-every file that the build makes, and `npm pack` stops when one of them is not there or is
-older than the source.
+binding and `lambda/bootstrap` for Linux x64, and `server/quarry-server` for Linux arm64,
+with `cargo zigbuild`. Install `zig` and `cargo-zigbuild` first, and add the Rust targets
+`x86_64-unknown-linux-gnu` and `aarch64-unknown-linux-gnu`. The package contains one
+`.node` file for each platform, and `index.js` loads the file for the platform it runs on:
+macOS on arm64, or Linux on x64 with glibc 2.28 or later. Git ignores every file that the
+build makes, and `npm pack` stops when one of them is not there or is older than the
+source.
 
 ## Use
 
@@ -57,9 +59,8 @@ const response = await quarry.search({ index: 'articles', tokens: { exact: [ 'ha
      [query worker][reader-protocol] does.
    * **Stores.** `durableBucket` and `servingBucket` select the S3 adapters, with the
      credentials and the region of the environment. `dataDirectory` selects two local
-     folders, as the [`quarry` command][command]
-     does. The binding has no [allow list][allow-list],
-     so the host selects the buckets.
+     folders, as the [`quarry` command][command] does. The binding has no
+     [allow list][allow-list], so the host selects the buckets.
    * **A process that only searches.** `readOnlyServing` makes the binding request
      [read-only sessions][read-only-sessions] on the serving bucket. Then `build` and `gc`
      reject.
@@ -76,19 +77,19 @@ const response = await quarry.search({ index: 'articles', tokens: { exact: [ 'ha
      processes write one transaction, such as a replace that loads a whole index (see
      [shared transactions][shared]).
    * **Build and garbage collection.** `build` and `gc` run in the process, on a thread of
-     their own, in the `single` [rebuild mode][rebuild-modes]. A
-     function host with a time limit uses the build host in `lambda/bootstrap` for
-     rebuilds and merges.
+     their own, in the `single` [rebuild mode][rebuild-modes]. A function host with a time
+     limit uses the build host in `lambda/bootstrap` for rebuilds and merges.
 
 ## On AWS Lambda
 
-[Quarry on AWS Lambda][lambda] tells how a function sets up the memory
-cache, the disk cache, and the local replica, how it keeps copies running after each
-response, and which indexes it copies at start.
+[Quarry on AWS Lambda][lambda] tells how a function sets up the memory cache, the disk
+cache, and the local replica, how it keeps copies running after each response, and which
+indexes it copies at start.
 
 [producer-api]: https://github.com/silvermine/quarry/blob/master/docs/producers.md#the-producer-api
 [hosts]: https://github.com/silvermine/quarry/blob/master/docs/run-modes.md#hosts
 [lambda-hosts]: https://github.com/silvermine/quarry/blob/master/docs/run-modes.md#lambda-hosts
+[search-server]: https://github.com/silvermine/quarry/blob/master/docs/server.md
 [shared]: https://github.com/silvermine/quarry/blob/master/docs/producers.md#shared-transactions
 [types]: https://github.com/silvermine/quarry/blob/master/crates/quarry-node/index.d.ts
 [reader-protocol]: https://github.com/silvermine/quarry/blob/master/docs/query.md#reader-protocol

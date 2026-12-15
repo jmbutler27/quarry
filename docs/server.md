@@ -244,7 +244,17 @@ price. `GET /v1/stats` has the epochs of each index.
 
 ## The container image
 
-Build the image for arm64 Linux from the root of the repository:
+The npm package [`@silvermine/quarry`](../crates/quarry-node/README.md) contains the
+program for Linux arm64, `server/quarry-server`. It needs glibc 2.28 or later, and the
+certificates that TLS needs. An image can copy it, and builds nothing:
+
+```dockerfile
+FROM gcr.io/distroless/cc-debian12
+COPY node_modules/@silvermine/quarry/server/quarry-server /usr/local/bin/quarry-server
+ENTRYPOINT [ "/usr/local/bin/quarry-server" ]
+```
+
+Or build the image for arm64 Linux from the root of the repository:
 
 ```bash
 docker build --platform linux/arm64 -f crates/quarry-server/Dockerfile -t quarry-server .
