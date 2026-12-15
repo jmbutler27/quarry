@@ -113,6 +113,9 @@ pub struct CollectionRecord {
 pub struct CollectOptions<'a> {
    pub durable: &'a dyn BlobStore,
    pub serving: &'a dyn BlobStore,
+
+   /// Whether `durable` and `serving` are one store, so that each object is deleted once.
+   pub has_one_tier: bool,
    pub clock: &'a dyn Clock,
    pub random: &'a dyn RandomSource,
 
@@ -755,13 +758,17 @@ impl<'a> Run<'a> {
          newest_log_modified,
          now: self.now,
       };
-      let (durable, serving) = (self.durable(), self.options.serving);
+      let (durable, serving, has_one_tier) = (self.durable(), self.options.serving, self.options.has_one_tier);
 
       for folder in DATA_FOLDERS {
          let keys = self.list_collectible(durable, folder, &rule).await?;
          let count = keys.len() as u64;
          let sizes: Vec<u64> = stream::iter(keys)
-            .map(|key| async move { Ok::<_, QuarryError>(delete_object(serving, &key).await? + delete_object(durable, &key).await?) })
+            .map(|key| async move {
+               let served = if has_one_tier { 0 } else { delete_object(serving, &key).await? };
+
+               Ok::<_, QuarryError>(served + delete_object(durable, &key).await?)
+            })
             .buffer_unordered(DELETE_CONCURRENCY)
             .try_collect()
             .await?;
@@ -770,7 +777,7 @@ impl<'a> Run<'a> {
          self.record.bytes_freed += sizes.into_iter().sum::<u64>();
       }
 
-      if !self.options.sweep_serving {
+      if !self.options.sweep_serving || has_one_tier {
          return Ok(());
       }
 
@@ -1293,6 +1300,7 @@ mod tests {
             serving: &self.serving,
             clock: self.clock.as_ref(),
             random: &SYSTEM_RANDOM,
+            has_one_tier: false,
             sweep_serving,
             local_roots,
             trace_id: "t".to_string(),

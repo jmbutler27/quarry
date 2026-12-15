@@ -24,7 +24,11 @@ impl TaskHost {
       let durable = Arc::new(S3BlobStore::new(client.clone(), settings.durable_bucket));
       let serving = Arc::new(S3BlobStore::new(client, settings.serving_bucket));
 
-      let options = EngineOptions { max_segment_units: settings.max_segment_units, ..EngineOptions::new(durable, serving) };
+      let options = EngineOptions {
+         max_segment_units: settings.max_segment_units,
+         has_one_tier: settings.has_one_bucket,
+         ..EngineOptions::new(durable, serving)
+      };
 
       TaskHost { engine: Engine::new(options) }
    }

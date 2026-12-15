@@ -99,8 +99,15 @@ impl QueryHost {
    async fn make_tiers(&self) -> Tiers {
       let client = make_s3_client(None).await;
       let region = client.config().region().map(|region| region.to_string()).unwrap_or_else(|| "us-east-1".to_string());
-      let store = ExpressStore::new(client.clone(), self.settings.serving_bucket.clone(), region, self.settings.max_sockets);
-      let serving: Arc<dyn BlobStore> = Arc::new(store.with_read_only_sessions(self.settings.read_only_serving));
+      let bucket = self.settings.serving_bucket.clone();
+      let serving: Arc<dyn BlobStore> = match self.settings.has_one_bucket {
+         true => Arc::new(S3BlobStore::new(client.clone(), bucket)),
+         false => {
+            let store = ExpressStore::new(client.clone(), bucket, region, self.settings.max_sockets);
+
+            Arc::new(store.with_read_only_sessions(self.settings.read_only_serving))
+         }
+      };
 
       Tiers { client, serving, replica: None, disk_cache: None }
    }
@@ -186,11 +193,16 @@ impl QueryHost {
          });
       }
 
-      Engine::new(EngineOptions {
+      Engine::new(self.get_engine_options(durable, tiers.serving.clone()))
+   }
+
+   fn get_engine_options(&self, durable: Arc<dyn BlobStore>, serving: Arc<dyn BlobStore>) -> EngineOptions {
+      EngineOptions {
          cache_bytes: self.settings.cache_bytes,
          index_heat: self.heat.clone(),
-         ..EngineOptions::new(durable, tiers.serving.clone())
-      })
+         has_one_tier: self.settings.has_one_bucket,
+         ..EngineOptions::new(durable, serving)
+      }
    }
 
    async fn get_engine(&self, mode: &str) -> Arc<Engine> {
@@ -307,4 +319,21 @@ async fn run_suggest(engine: &Engine, request: Value) -> Result<Map<String, Valu
 
 async fn run_get(engine: &Engine, get: GetEvent) -> Result<Map<String, Value>, Diagnostic> {
    to_fields(&engine.get(&get.index, &get.ids, get.epoch, get.claims).await.map_err(to_failure)?)
+}
+
+#[cfg(test)]
+mod tests {
+   use quarry::testing::memory_blob_store::MemoryBlobStore;
+
+   use super::*;
+
+   #[test]
+   fn the_engine_knows_that_one_bucket_is_both_tiers() {
+      for has_one_bucket in [false, true] {
+         let host = QueryHost::new(Settings { has_one_bucket, ..Settings::default() });
+         let store = Arc::new(MemoryBlobStore::new());
+
+         assert_eq!(host.get_engine_options(store.clone(), store).has_one_tier, has_one_bucket);
+      }
+   }
 }

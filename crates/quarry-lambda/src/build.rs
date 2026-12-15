@@ -54,6 +54,7 @@ pub struct BuildHost {
    lambda: aws_sdk_lambda::Client,
    task_function: Option<String>,
    max_segment_units: Option<u64>,
+   has_one_bucket: bool,
 }
 
 /// The builder's view of one invocation: how long it has left, and the task function
@@ -193,6 +194,7 @@ impl BuildHost {
          lambda: aws_sdk_lambda::Client::new(&config),
          task_function: settings.task_function,
          max_segment_units: settings.max_segment_units,
+         has_one_bucket: settings.has_one_bucket,
       }
    }
 
@@ -224,6 +226,7 @@ impl BuildHost {
          host: Some(host),
          rebuild_mode: Some(RebuildMode::Parallel),
          max_segment_units: self.max_segment_units,
+         has_one_tier: self.has_one_bucket,
          ..EngineOptions::new(self.durable.clone(), self.serving.clone())
       });
 

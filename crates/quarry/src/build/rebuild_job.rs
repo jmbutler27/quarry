@@ -1419,7 +1419,7 @@ impl<'a> RebuildJob<'a> {
          Ok(result) => {
             // A task copies its own segment to the serving tier, so the commit that
             // adopts every slice copies nothing, however large the index.
-            store_segment_files(self.ctx.durable.as_ref(), self.ctx.serving.as_ref(), self.ctx.index_id, &result).await?;
+            store_segment_files(self.ctx.durable.as_ref(), self.ctx.copy_tier, self.ctx.index_id, &result).await?;
 
             WriteOutput {
                attempt,
@@ -1842,6 +1842,7 @@ mod tests {
                index_id: "news",
                durable: &self.durable,
                serving: &self.serving,
+               copy_tier: Some(self.serving.as_ref()),
                clock: &self.clock,
                random: &self.random,
                snapshot: Some(&self.snapshot),

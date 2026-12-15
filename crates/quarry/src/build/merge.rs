@@ -551,7 +551,7 @@ pub(crate) mod one_pass {
          };
          let result = write_segment(&self.slice, &options).await?;
 
-         store_segment_files(self.ctx.durable.as_ref(), self.ctx.serving.as_ref(), self.ctx.index_id, &result).await?;
+         store_segment_files(self.ctx.durable.as_ref(), self.ctx.copy_tier, self.ctx.index_id, &result).await?;
          self.content.add_stored_segment(result.entry, result.source, result.term_key_collisions);
          self.ord_base += self.slice.len() as u32;
          self.slice.clear();

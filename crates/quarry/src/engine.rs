@@ -89,6 +89,10 @@ pub struct EngineOptions {
    /// its local replica.
    pub index_heat: Option<Arc<IndexHeat>>,
 
+   /// Whether `durable` and `serving` are one store (docs/run-modes.md#one-tier). Builds then
+   /// copy no object to the serving tier, and garbage collection deletes each object once.
+   pub has_one_tier: bool,
+
    /// How long searches stay on an index's local epoch after a newer one is found
    /// ([`Engine::set_local_epoch`]); 300 seconds by default.
    pub max_switch_delay_millis: i64,
@@ -116,8 +120,14 @@ impl EngineOptions {
          rebuild_mode: None,
          rebuild_budget_millis: None,
          index_heat: None,
+         has_one_tier: false,
          max_switch_delay_millis: DEFAULT_MAX_SWITCH_DELAY_MILLIS,
       }
+   }
+
+   /// Options with every default, over one store that is both tiers.
+   pub fn with_one_tier(store: Arc<dyn BlobStore>) -> EngineOptions {
+      EngineOptions { has_one_tier: true, ..EngineOptions::new(store.clone(), store) }
    }
 }
 
@@ -252,6 +262,7 @@ pub struct Engine {
    rebuild_budget_millis: Option<u64>,
    index_heat: Option<Arc<IndexHeat>>,
    context: SearchContext,
+   has_one_tier: bool,
    max_switch_delay_millis: i64,
    epochs: Mutex<HashMap<String, CachedEpoch>>,
    manifests: LruCache<Arc<CachedManifest>>,
@@ -259,7 +270,10 @@ pub struct Engine {
 
 impl Engine {
    pub fn new(options: EngineOptions) -> Engine {
-      let store = TieredStore::new(options.serving.clone(), options.durable.clone());
+      let store = match options.has_one_tier {
+         true => TieredStore::with_one_tier(options.serving.clone()),
+         false => TieredStore::new(options.serving.clone(), options.durable.clone()),
+      };
       let admit = options.index_heat.clone().map(|heat| -> Admit { Box::new(move |key: &str| heat.is_key_hot(key)) });
       let cache: LruCache<CachedObject> = LruCache::with_admit(options.cache_bytes.unwrap_or(DEFAULT_CACHE_BYTES), admit);
 
@@ -274,6 +288,7 @@ impl Engine {
          rebuild_budget_millis: options.rebuild_budget_millis,
          index_heat: options.index_heat,
          context: SearchContext { store: Arc::new(store), cache: Arc::new(cache) },
+         has_one_tier: options.has_one_tier,
          max_switch_delay_millis: options.max_switch_delay_millis,
          epochs: Mutex::new(HashMap::new()),
          manifests: LruCache::new(options.manifest_cache_bytes.unwrap_or(DEFAULT_MANIFEST_CACHE_BYTES)),
@@ -417,6 +432,7 @@ impl Engine {
       let collect_options = CollectOptions {
          durable: &*self.durable,
          serving: &*self.serving,
+         has_one_tier: self.has_one_tier,
          clock: &*self.clock,
          random: &*self.random,
          sweep_serving: options.sweep_serving,
@@ -433,6 +449,7 @@ impl Engine {
          clock: Some(self.clock.clone()),
          random: Some(self.random.clone()),
          host: self.host.clone(),
+         has_one_tier: self.has_one_tier,
          max_segment_units: self.max_segment_units.map(|units| units as usize),
          rebuild_mode: self.rebuild_mode,
          rebuild_budget_millis: self.rebuild_budget_millis.map(|millis| millis as i64),

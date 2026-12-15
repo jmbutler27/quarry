@@ -48,6 +48,10 @@ struct StorageArgs {
    #[arg(long, global = true, env = "QUARRY_SERVING_BUCKET")]
    serving_bucket: Option<String>,
 
+   /// Use the durable bucket as the serving tier too, so builds copy no objects
+   #[arg(long, global = true, env = "QUARRY_ONE_BUCKET")]
+   one_bucket: bool,
+
    /// A development bucket the command may use; every bucket must be listed
    #[arg(long = "allow-bucket", global = true, env = "QUARRY_ALLOWED_BUCKETS", value_delimiter = ',')]
    allowed_buckets: Vec<String>,
@@ -207,6 +211,7 @@ fn make_engine(stores: &Stores, args: &BuildArgs, host: Option<Arc<dyn BuilderHo
       max_segment_units: args.max_segment_units,
       rebuild_mode: Some(to_rebuild_mode(args.rebuild_mode)),
       rebuild_budget_millis: Some(args.rebuild_budget_seconds * 1000),
+      has_one_tier: stores.has_one_tier,
       ..EngineOptions::new(stores.durable.clone(), stores.serving.clone())
    })
 }
@@ -216,6 +221,7 @@ async fn run(cli: Cli) -> Result<(), String> {
       data: cli.storage.data.clone(),
       durable_bucket: cli.storage.durable_bucket.clone(),
       serving_bucket: cli.storage.serving_bucket.clone(),
+      has_one_bucket: cli.storage.one_bucket,
       allowed_buckets: cli.storage.allowed_buckets.clone(),
    };
    let stores = open_stores(&config).await?;

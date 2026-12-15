@@ -102,11 +102,14 @@ impl GcHost {
       GcHost::over(
          Arc::new(S3BlobStore::new(client.clone(), settings.durable_bucket)),
          Arc::new(S3BlobStore::new(client, settings.serving_bucket)),
+         settings.has_one_bucket,
       )
    }
 
-   fn over(durable: Arc<dyn BlobStore>, serving: Arc<dyn BlobStore>) -> GcHost {
-      GcHost { durable: durable.clone(), engine: Engine::new(EngineOptions::new(durable, serving)) }
+   fn over(durable: Arc<dyn BlobStore>, serving: Arc<dyn BlobStore>, has_one_tier: bool) -> GcHost {
+      let options = EngineOptions { has_one_tier, ..EngineOptions::new(durable.clone(), serving) };
+
+      GcHost { durable, engine: Engine::new(options) }
    }
 
    /// One full collection run of one index, serving-tier sweep included.
@@ -194,7 +197,7 @@ mod tests {
          create_with_confirmation(&*durable, &key, b"not a manifest".to_vec().into()).await.unwrap();
       }
 
-      GcHost::over(durable, Arc::new(MemoryBlobStore::new()))
+      GcHost::over(durable, Arc::new(MemoryBlobStore::new()), false)
    }
 
    fn list_collected(records: &[Value]) -> Vec<&str> {

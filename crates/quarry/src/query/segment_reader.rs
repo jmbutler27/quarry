@@ -94,12 +94,19 @@ fn to_range(offset: u64, length: u64) -> Option<ByteRange> {
 /// the serving tier fails or lacks an object (docs/query.md).
 pub struct TieredStore {
    serving: Arc<dyn BlobStore>,
-   durable: Arc<dyn BlobStore>,
+
+   /// `None` when the serving tier is the durable tier too: a read that failed there would
+   /// only fail again.
+   durable: Option<Arc<dyn BlobStore>>,
 }
 
 impl TieredStore {
    pub fn new(serving: Arc<dyn BlobStore>, durable: Arc<dyn BlobStore>) -> TieredStore {
-      TieredStore { serving, durable }
+      TieredStore { serving, durable: Some(durable) }
+   }
+
+   pub fn with_one_tier(store: Arc<dyn BlobStore>) -> TieredStore {
+      TieredStore { serving: store, durable: None }
    }
 
    pub async fn get(&self, key: &str, range: Option<ByteRange>) -> Result<Bytes> {
@@ -119,9 +126,11 @@ impl TieredStore {
       let bytes = match self.serving.get(key, range).await {
          Ok(bytes) => bytes,
          Err(err @ QuarryError::CorruptData(_)) => return Err(err),
-         Err(_) => {
+         Err(err) => {
+            let durable = self.durable.as_ref().ok_or(err)?;
+
             record_read(0);
-            self.durable.get(key, range).await?
+            durable.get(key, range).await?
          }
       };
 

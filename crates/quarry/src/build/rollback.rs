@@ -56,14 +56,17 @@ pub fn list_referenced_objects(snapshot: &EpochSnapshot) -> Vec<(String, bool)> 
 
 async fn find_missing(
    durable: &dyn BlobStore,
-   serving: &dyn BlobStore,
+   copy_tier: Option<&dyn BlobStore>,
    prefix: &str,
    objects: &[(String, bool)],
 ) -> Result<Option<String>> {
    for (key, is_served) in objects {
       let full_key = format!("{prefix}{key}");
       let is_on_durable = durable.head(&full_key).await?.is_some();
-      let is_on_serving = !is_served || serving.head(&full_key).await?.is_some();
+      let is_on_serving = match copy_tier.filter(|_| *is_served) {
+         Some(serving) => serving.head(&full_key).await?.is_some(),
+         None => true,
+      };
 
       if !is_on_durable || !is_on_serving {
          return Ok(Some(key.clone()));
@@ -77,7 +80,7 @@ async fn find_missing(
 /// epoch.
 pub async fn roll_back(builder: &Builder, index_id: &str, target: u64) -> Result<BuildRecord> {
    let durable = builder.get_durable().as_ref();
-   let serving = builder.get_serving().as_ref();
+   let copy_tier = builder.get_copy_tier();
    let clock = builder.get_clock().as_ref();
    let random = builder.get_random().as_ref();
    let prefix = get_index_prefix(index_id);
@@ -114,7 +117,7 @@ pub async fn roll_back(builder: &Builder, index_id: &str, target: u64) -> Result
       Err(err) => return Err(err),
    };
 
-   if let Some(missing) = find_missing(durable, serving, &prefix, &list_referenced_objects(&restored)).await? {
+   if let Some(missing) = find_missing(durable, copy_tier, &prefix, &list_referenced_objects(&restored)).await? {
       return Ok(record.with_outcome(BuildOutcome::Failed, format!("epoch {target} references {missing}, which no longer exists")));
    }
 
@@ -134,7 +137,7 @@ pub async fn roll_back(builder: &Builder, index_id: &str, target: u64) -> Result
    manifest.insert("state".into(), json!(state_key));
    manifest.insert("objects".into(), serde_json::Value::Object(objects));
 
-   for store in [durable, serving] {
+   for store in [durable].into_iter().chain(copy_tier) {
       if clock.now() > held.deadline {
          return Ok(record.with_outcome(BuildOutcome::AbandonedTimeout, "the build limit passed while writing"));
       }

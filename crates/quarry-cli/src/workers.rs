@@ -19,8 +19,10 @@ pub struct WorkerHost {
 pub fn child_arguments(storage: &StorageArgs, build: &BuildArgs) -> Vec<String> {
    let mut arguments = vec!["--data".to_string(), storage.data.to_string_lossy().into_owned()];
 
-   if let (Some(durable), Some(serving)) = (&storage.durable_bucket, &storage.serving_bucket) {
-      arguments.extend(["--durable-bucket".to_string(), durable.clone(), "--serving-bucket".to_string(), serving.clone()]);
+   if let Some(durable) = &storage.durable_bucket {
+      arguments.extend(["--durable-bucket".to_string(), durable.clone()]);
+      arguments.extend(storage.serving_bucket.iter().flat_map(|serving| ["--serving-bucket".to_string(), serving.clone()]));
+      arguments.extend(storage.one_bucket.then(|| "--one-bucket".to_string()));
       arguments.extend(["--allow-bucket".to_string(), storage.allowed_buckets.join(",")]);
    }
 
@@ -77,6 +79,7 @@ mod tests {
          data: "/data".into(),
          durable_bucket: Some("dev-durable".to_string()),
          serving_bucket: Some("dev-serving".to_string()),
+         one_bucket: false,
          allowed_buckets: vec!["dev-durable".to_string(), "dev-serving".to_string()],
       };
       let build = BuildArgs {
@@ -101,5 +104,20 @@ mod tests {
             "1000"
          ]
       );
+   }
+
+   #[test]
+   fn passes_the_one_bucket_option_to_children() {
+      let storage = StorageArgs {
+         data: "data".into(),
+         durable_bucket: Some("dev".to_string()),
+         serving_bucket: None,
+         one_bucket: true,
+         allowed_buckets: vec!["dev".to_string()],
+      };
+      let build =
+         BuildArgs { rebuild_mode: ModeArg::Parallel, rebuild_budget_seconds: 600, max_segment_units: None, rebuild_workers: Some(2) };
+
+      assert_eq!(child_arguments(&storage, &build), ["--data", "data", "--durable-bucket", "dev", "--one-bucket", "--allow-bucket", "dev"]);
    }
 }

@@ -6,7 +6,8 @@
 //! * `task` runs one stored rebuild task ([`task`]);
 //! * `gc` runs garbage collection for one index or for every index ([`gc`]).
 //!
-//! Every host reads `DURABLE_BUCKET`, `SERVING_BUCKET`, `THREADS`, `MAX_SOCKETS`, and
+//! Every host reads `DURABLE_BUCKET`, `SERVING_BUCKET`, `ONE_BUCKET` (which makes the durable
+//! bucket the serving tier too), `THREADS`, `MAX_SOCKETS`, and
 //! `CACHE_MB`; the build and task hosts also read `MAX_SEGMENT_UNITS`; the query host also reads `REPLICA_MB`, `REPLICA_STREAMS`,
 //! `READ_ONLY_SERVING` (which makes the serving tier's sessions read-only),
 //! `REPLICA_MIN_QUERIES`, `DISK_CACHE_MB`, `HOT_INDEXES` (which turns on query counts
@@ -29,9 +30,13 @@ use serde_json::Value;
 static LOADED_AT: OnceLock<Instant> = OnceLock::new();
 
 /// What every host reads from its environment.
+#[cfg_attr(test, derive(Default))]
 pub struct Settings {
    pub durable_bucket: String,
    pub serving_bucket: String,
+
+   /// Whether the durable bucket is the serving tier too.
+   pub has_one_bucket: bool,
    pub max_sockets: usize,
    pub cache_bytes: Option<u64>,
    pub warm_serving: bool,
@@ -115,9 +120,14 @@ fn read_host_kind() -> Result<HostKind, Error> {
 }
 
 fn read_settings() -> Result<Settings, Error> {
+   let durable_bucket = std::env::var("DURABLE_BUCKET")?;
+   let has_one_bucket = std::env::var("ONE_BUCKET").is_ok_and(|value| value == "true");
+   let serving_bucket = if has_one_bucket { durable_bucket.clone() } else { std::env::var("SERVING_BUCKET")? };
+
    Ok(Settings {
-      durable_bucket: std::env::var("DURABLE_BUCKET")?,
-      serving_bucket: std::env::var("SERVING_BUCKET")?,
+      durable_bucket,
+      serving_bucket,
+      has_one_bucket,
       max_sockets: env_or("MAX_SOCKETS", 64),
       cache_bytes: env_mb("CACHE_MB"),
       warm_serving: std::env::var("WARM_SERVING").map_or(true, |value| value != "false"),

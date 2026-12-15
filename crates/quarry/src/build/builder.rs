@@ -117,6 +117,10 @@ pub struct JobContext<'a> {
    pub index_id: &'a str,
    pub durable: &'a Arc<dyn BlobStore>,
    pub serving: &'a Arc<dyn BlobStore>,
+
+   /// Where each served object is copied: the serving tier, or `None` when it is the
+   /// durable tier too.
+   pub copy_tier: Option<&'a dyn BlobStore>,
    pub clock: &'a Arc<dyn Clock>,
    pub random: &'a Arc<dyn RandomSource>,
 
@@ -569,6 +573,9 @@ pub struct BuilderOptions {
    pub random: Option<Arc<dyn RandomSource>>,
    pub host: Option<Arc<dyn BuilderHost>>,
 
+   /// Whether `durable` and `serving` are one store, so that no object needs a copy.
+   pub has_one_tier: bool,
+
    /// The most units (documents plus children) one segment of a rebuild, merge, or
    /// transaction over the caps holds, which bounds the builder's memory.
    pub max_segment_units: Option<usize>,
@@ -592,6 +599,7 @@ impl BuilderOptions {
          clock: None,
          random: None,
          host: None,
+         has_one_tier: false,
          max_segment_units: None,
          rebuild_mode: None,
          rebuild_budget_millis: None,
@@ -662,6 +670,7 @@ pub struct Builder {
    random: Arc<dyn RandomSource>,
    host: Arc<dyn BuilderHost>,
    builder_id: String,
+   has_one_tier: bool,
    max_segment_units: usize,
    rebuild_mode: RebuildMode,
    rebuild_budget_millis: i64,
@@ -680,6 +689,7 @@ impl Builder {
       Builder {
          durable: options.durable,
          serving: options.serving,
+         has_one_tier: options.has_one_tier,
          clock: options.clock.unwrap_or_else(|| Arc::new(SystemClock)),
          random,
          host: options.host.unwrap_or_else(|| Arc::new(UnlimitedHost)),
@@ -698,8 +708,9 @@ impl Builder {
       &self.durable
    }
 
-   pub(crate) fn get_serving(&self) -> &Arc<dyn BlobStore> {
-      &self.serving
+   /// Where each served object is copied, or `None` when the tiers are one store.
+   pub(crate) fn get_copy_tier(&self) -> Option<&dyn BlobStore> {
+      (!self.has_one_tier).then(|| self.serving.as_ref())
    }
 
    pub(crate) fn get_clock(&self) -> &Arc<dyn Clock> {
@@ -807,6 +818,7 @@ impl Builder {
          index_id,
          durable: &self.durable,
          serving: &self.serving,
+         copy_tier: self.get_copy_tier(),
          clock: &self.clock,
          random: &self.random,
          snapshot,
@@ -1544,7 +1556,9 @@ impl Builder {
          }
       }
 
-      for key in &mirror {
+      let copies = self.get_copy_tier().into_iter().flat_map(|serving| mirror.iter().map(move |key| (serving, key)));
+
+      for (serving, key) in copies {
          if self.clock.now() > deadline {
             return Ok(record.with_outcome(BuildOutcome::AbandonedTimeout, "the build limit passed while mirroring"));
          }
@@ -1556,9 +1570,9 @@ impl Builder {
          };
          let checksum = crc64nvme_base64(&bytes);
          let length = bytes.len() as u64;
-         let is_created = create_with_confirmation(self.serving.as_ref(), &full_key, bytes).await? == PutResult::Created;
+         let is_created = create_with_confirmation(serving, &full_key, bytes).await? == PutResult::Created;
          let copy = match is_created {
-            true => self.serving.head(&full_key).await?,
+            true => serving.head(&full_key).await?,
             false => None,
          };
 

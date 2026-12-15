@@ -74,6 +74,24 @@ languages of each region. Such a deployment lists those indexes in `WARM_INDEXES
 each new instance copies them to its local replica after its first responses
 ([warming a new worker](query.md#warming-a-new-worker)).
 
+### One tier
+
+The remote mode can run with one general-purpose bucket that is both tiers, for a
+long-lived server that keeps the indexes on its local disk. Then the serving tier needs no
+low latency, and the second copy of each object has no purpose. The option is explicit. It
+is `has_one_tier` in the engine's options, `ONE_BUCKET` for the
+[Lambda hosts](#environment-variables), and `--one-bucket` for the
+[command](#options-of-every-command). The Node.js binding uses it when `open` gets a
+`durableBucket` and no `servingBucket`. With it:
+
+   * A build writes each object one time, and copies none to a serving tier.
+   * A rollback checks and writes one store.
+   * Garbage collection deletes each object one time, and does no serving-tier sweep.
+
+Give every host of an index the same value. A build with this option leaves nothing in a
+separate serving bucket, so a query host that has one reads each new object from the
+durable tier, after a failed read of the serving tier.
+
 ## Change sources
 
 Every change source calls the build host with an index identifier. Only commit records
@@ -199,8 +217,9 @@ of three forms: inline JSON, `@path` to read a file, or `-` to read standard inp
 | Option | Environment variable | Default | Meaning |
 | --- | --- | --- | --- |
 | `--data <dir>` | `QUARRY_DATA` | `./quarry-data` | The local directory that holds `durable/` and `serving/` |
-| `--durable-bucket <name>` | `QUARRY_DURABLE_BUCKET` | None | Use this S3 bucket as the durable tier instead of `--data`. Give this option and `--serving-bucket` together, or give neither |
+| `--durable-bucket <name>` | `QUARRY_DURABLE_BUCKET` | None | Use this S3 bucket as the durable tier instead of `--data`. Give this option with `--serving-bucket` or with `--one-bucket` |
 | `--serving-bucket <name>` | `QUARRY_SERVING_BUCKET` | None | Use this S3 bucket as the serving tier instead of `--data` |
+| `--one-bucket` | `QUARRY_ONE_BUCKET` | Off | The durable bucket is the serving tier too ([one tier](#one-tier)) |
 | `--allow-bucket <name>` | `QUARRY_ALLOWED_BUCKETS` | None | A bucket the command may use ([the safety allow list](#the-safety-allow-list)). Repeat the option or separate names with commas |
 | `--rebuild-mode <mode>` | None | `single` | How a replace's rebuild runs: `single`, `serial`, or `parallel` ([rebuild modes](builder.md#rebuild-modes)) |
 | `--rebuild-budget <seconds>` | None | 600 | How long a serial rebuild runs per invocation |
@@ -265,13 +284,13 @@ The `quarry-lambda` crate builds one `bootstrap` binary for four function hosts.
 
 ### Environment variables
 
-A number that does not parse is the same as an unset variable. Every host needs both
-buckets.
+A number that does not parse is the same as an unset variable.
 
 | Variable | Used by | Default | Meaning |
 | --- | --- | --- | --- |
 | `DURABLE_BUCKET` | Every host | Required | The durable tier's bucket |
-| `SERVING_BUCKET` | Every host | Required | The serving tier's bucket. The query host reads it through the S3 Express One Zone adapter, and the other hosts through the S3 adapter |
+| `ONE_BUCKET` | Every host | Off | The durable bucket is the serving tier too, and `SERVING_BUCKET` is not read ([one tier](#one-tier)). Only `true` turns it on |
+| `SERVING_BUCKET` | Every host | Required without `ONE_BUCKET` | The serving tier's bucket. The query host reads it through the S3 Express One Zone adapter, and the other hosts through the S3 adapter |
 | `THREADS` | Every host | 1 | Runtime worker threads. 1 runs a single-threaded runtime |
 | `MAX_SEGMENT_UNITS` | Build, task | The builder's default | The most units (documents plus children) one segment of a rebuild or a merge holds, which bounds the memory of the task that writes it ([rebuild modes](builder.md#rebuild-modes)). Lower it for an index with large documents |
 | `MAX_SOCKETS` | Query | 64 | Serving-tier reads in flight at once |

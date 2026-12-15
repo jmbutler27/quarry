@@ -47,6 +47,7 @@ pub struct Options {
 struct Tiers {
    durable: Arc<dyn BlobStore>,
    serving: Arc<dyn BlobStore>,
+   has_one_tier: bool,
 
    /// What a collection run cleans up and names itself: `GcOptions`' `local_roots` and `mode`.
    local_roots: Vec<PathBuf>,
@@ -149,6 +150,7 @@ fn open_local(data: &Path) -> Tiers {
    Tiers {
       durable: Arc::new(FsBlobStore::new(&durable_root)),
       serving: Arc::new(FsBlobStore::new(&serving_root)),
+      has_one_tier: false,
       local_roots: vec![durable_root, serving_root],
       mode: "local",
    }
@@ -167,7 +169,7 @@ async fn open_remote(durable_bucket: &str, serving_bucket: Option<&str>, max_soc
       None => durable.clone(),
    };
 
-   Tiers { durable, serving, local_roots: Vec::new(), mode: "remote" }
+   Tiers { durable, serving, has_one_tier: serving_bucket.is_none(), local_roots: Vec::new(), mode: "remote" }
 }
 
 async fn open_tiers(options: &Options) -> Result<Tiers, Failure> {
@@ -236,6 +238,7 @@ pub async fn open(options: Options) -> Result<Opened, Failure> {
    let engine = Engine::new(EngineOptions {
       cache_bytes: options.cache_mb.map(|mb| mb.saturating_mul(MIB)),
       index_heat: heat,
+      has_one_tier: tiers.has_one_tier,
       ..EngineOptions::new(tiers.durable, serving)
    });
 
