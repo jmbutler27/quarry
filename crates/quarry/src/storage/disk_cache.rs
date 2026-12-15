@@ -66,6 +66,9 @@ struct Entry {
 struct State {
    entries: HashMap<Digest32, Entry>,
    seen: HashSet<Digest32>,
+
+   /// The reads that are being written. Two writers of one read would share a file.
+   writing: HashSet<Digest32>,
    bytes: u64,
    tick: u64,
 }
@@ -167,7 +170,8 @@ impl Shared {
       }
    }
 
-   /// Whether a read just returned should be kept: the second sighting of a small read.
+   /// Whether a read just returned should be kept: the second sighting of a small read. The
+   /// caller must then `keep` it.
    fn is_admitted(&self, digest: &Digest32, size: u64) -> bool {
       if size > self.options.max_object_bytes || self.writes.load(Ordering::Relaxed) >= WRITES_IN_FLIGHT {
          return false;
@@ -175,10 +179,11 @@ impl Shared {
 
       let mut state = self.lock();
 
-      if state.entries.contains_key(digest) {
+      if state.entries.contains_key(digest) || state.writing.contains(digest) {
          return false;
       }
       if state.seen.remove(digest) {
+         state.writing.insert(*digest);
          return true;
       }
       if state.seen.len() >= SEEN_LIMIT {
@@ -248,6 +253,7 @@ impl Shared {
                let _ = std::fs::remove_file(&partial);
             }
          }
+         shared.lock().writing.remove(&digest);
          shared.writes.fetch_sub(1, Ordering::Relaxed);
       });
    }
@@ -266,11 +272,11 @@ impl BlobStore for DiskCache {
 
       if let Some(size) = self.shared.get_kept_size(&digest) {
          match self.shared.read_kept(&digest, size).await {
-            Ok(bytes) => {
-               record_local_read(bytes.len() as u64);
+            Ok(bytes) if bytes.len() as u64 == size => {
+               record_local_read(size);
                return Ok(Bytes::from(bytes));
             }
-            Err(_) => self.shared.forget(&digest),
+            Ok(_) | Err(_) => self.shared.forget(&digest),
          }
       }
 
@@ -382,6 +388,41 @@ mod tests {
       cache.shared.add(digest, 40);
 
       assert_eq!((cache.get_stats().objects, cache.get_stats().bytes), (1, BLOCK_BYTES));
+      std::fs::remove_dir_all(&root).unwrap();
+   }
+
+   #[tokio::test]
+   async fn one_read_is_written_by_one_writer_at_a_time() {
+      let root = make_root();
+      let inner = Arc::new(FsBlobStore::with_sync(root.join("store"), false));
+      let cache = DiskCache::new(inner, DiskCacheOptions::new(root.join("cache"), 10 * BLOCK_BYTES)).unwrap();
+      let digest = get_digest("k", None);
+      let admit = || cache.shared.is_admitted(&digest, 40);
+
+      assert_eq!([admit(), admit(), admit(), admit()], [false, true, false, false], "the second sighting writes the file");
+
+      cache.shared.keep(digest, Bytes::from(vec![1u8; 40]));
+      wait_for_objects(&cache, 1).await;
+      cache.shared.forget(&digest);
+      assert_eq!([admit(), admit()], [false, true], "and can do so again when the file is gone");
+      std::fs::remove_dir_all(&root).unwrap();
+   }
+
+   #[tokio::test]
+   async fn a_file_of_another_length_is_not_an_answer() {
+      let root = make_root();
+      let inner = Arc::new(FsBlobStore::with_sync(root.join("store"), false));
+      let body = Bytes::from(vec![1u8; 40]);
+
+      inner.put_if_absent("k", body.clone(), &crate::formats::crc64nvme::crc64nvme_base64(&body)).await.unwrap();
+
+      let cache = DiskCache::new(inner, DiskCacheOptions::new(root.join("cache"), 10 * BLOCK_BYTES)).unwrap();
+
+      cache.get("k", None).await.unwrap();
+      cache.get("k", None).await.unwrap();
+      wait_for_objects(&cache, 1).await;
+      std::fs::write(cache.shared.get_path(&get_digest("k", None)), [1u8; 7]).unwrap();
+      assert_eq!(cache.get("k", None).await.unwrap(), body);
       std::fs::remove_dir_all(&root).unwrap();
    }
 
