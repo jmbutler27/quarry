@@ -14,7 +14,7 @@ use indexmap::IndexMap;
 use crate::build::builder::{BuildRecord, Builder, BuilderHost, BuilderOptions};
 use crate::build::log::{get_index_prefix, get_log_prefix, get_segment_prefix, list_all};
 use crate::build::rebuild_job::{RebuildMode, RebuildTask};
-use crate::build::settings::get_effective_settings;
+use crate::build::settings::{get_effective_settings, DEFAULT_SETTINGS};
 use crate::cache::index_heat::IndexHeat;
 use crate::cache::lru_cache::{Admit, LruCache};
 use crate::clock::{Clock, SystemClock};
@@ -32,6 +32,7 @@ use crate::storage::blob_store::{BlobStore, ListOptions};
 use crate::storage::keys::assert_valid_index_id;
 
 const DEFAULT_CACHE_BYTES: u64 = 512 * 1024 * 1024;
+const DEFAULT_MANIFEST_CACHE_BYTES: u64 = 64 * 1024 * 1024;
 const LIST_TIMEOUT: Duration = Duration::from_millis(2000);
 const STALE_LIMIT_MILLIS: f64 = 15.0 * 60.0 * 1000.0;
 
@@ -51,6 +52,11 @@ pub struct EngineOptions {
 
    /// The memory cache's bound, shared by every index; 512 MiB when omitted.
    pub cache_bytes: Option<u64>,
+
+   /// The bound of the manifests kept in memory, in bytes of their stored form; 64 MiB when
+   /// omitted. A large index's manifest is a few hundred kilobytes, and each new epoch has
+   /// one.
+   pub manifest_cache_bytes: Option<u64>,
 
    /// The system clock when omitted.
    pub clock: Option<Arc<dyn Clock>>,
@@ -85,6 +91,7 @@ impl EngineOptions {
          durable,
          serving,
          cache_bytes: None,
+         manifest_cache_bytes: None,
          clock: None,
          random: None,
          host: None,
@@ -123,6 +130,10 @@ impl Default for GcOptions {
 struct CachedEpoch {
    epoch: u64,
    confirmed_at: i64,
+
+   /// The index's `refreshSeconds`, in milliseconds, from the newest manifest read. It is
+   /// here because the manifest cache can drop the manifest before the next refresh.
+   refresh_millis: f64,
 }
 
 /// What a worker keeps of one epoch's manifest: its settings, for the refresh interval,
@@ -147,7 +158,7 @@ pub struct Engine {
    index_heat: Option<Arc<IndexHeat>>,
    context: SearchContext,
    epochs: Mutex<HashMap<String, CachedEpoch>>,
-   manifests: Mutex<HashMap<String, Arc<CachedManifest>>>,
+   manifests: LruCache<Arc<CachedManifest>>,
 }
 
 impl Engine {
@@ -168,7 +179,7 @@ impl Engine {
          index_heat: options.index_heat,
          context: SearchContext { store: Arc::new(store), cache: Arc::new(cache) },
          epochs: Mutex::new(HashMap::new()),
-         manifests: Mutex::new(HashMap::new()),
+         manifests: LruCache::new(options.manifest_cache_bytes.unwrap_or(DEFAULT_MANIFEST_CACHE_BYTES)),
       }
    }
 
@@ -377,13 +388,7 @@ impl Engine {
 
       let cached = lock(&self.epochs).get(index_id).copied();
       let now = self.clock.now();
-      let cached_settings = cached.and_then(|cached| {
-         lock(&self.manifests).get(&get_manifest_key(index_id, cached.epoch)).and_then(|manifest| manifest.settings.clone())
-      });
-      let refresh_millis = match cached {
-         Some(_) => get_effective_settings(cached_settings.as_ref()).refresh_seconds * 1000.0,
-         None => 0.0,
-      };
+      let refresh_millis = cached.map_or(0.0, |cached| cached.refresh_millis);
 
       if let Some(cached) = cached.filter(|cached| ((now - cached.confirmed_at) as f64) < refresh_millis) {
          return Ok(cached.epoch);
@@ -391,7 +396,9 @@ impl Engine {
 
       match self.list_newest_epoch(index_id, cached).await {
          Ok(newest) => {
-            lock(&self.epochs).insert(index_id.to_string(), CachedEpoch { epoch: newest, confirmed_at: now });
+            let refresh_millis = cached.map_or(DEFAULT_SETTINGS.refresh_seconds * 1000.0, |cached| cached.refresh_millis);
+
+            lock(&self.epochs).insert(index_id.to_string(), CachedEpoch { epoch: newest, confirmed_at: now, refresh_millis });
             Ok(newest)
          }
          Err(err) => {
@@ -425,12 +432,11 @@ impl Engine {
    async fn get_manifest(&self, index_id: &str, epoch: u64) -> Result<Arc<CachedManifest>> {
       assert_valid_index_id(index_id)?;
 
-      let key = get_manifest_key(index_id, epoch);
+      self.manifests.get_or_load(&get_manifest_key(index_id, epoch), || self.read_manifest(index_id, epoch)).await
+   }
 
-      if let Some(cached) = lock(&self.manifests).get(&key) {
-         return Ok(cached.clone());
-      }
-
+   /// Read and parse a manifest, with its stored size.
+   async fn read_manifest(&self, index_id: &str, epoch: u64) -> Result<(Arc<CachedManifest>, u64)> {
       let bytes = self.durable.get(&format!("{}{}", get_index_prefix(index_id), get_log_key(epoch)), None).await?;
       let manifest = parse_manifest(&bytes)?;
 
@@ -444,10 +450,12 @@ impl Engine {
          synonyms: manifest.synonyms,
          shared_dictionary: manifest.shared_dictionary,
       };
-      let cached = Arc::new(CachedManifest { settings: manifest.settings, view: Arc::new(view) });
 
-      lock(&self.manifests).insert(key, cached.clone());
-      Ok(cached)
+      if let Some(cached) = lock(&self.epochs).get_mut(index_id).filter(|cached| cached.epoch == epoch) {
+         cached.refresh_millis = get_effective_settings(manifest.settings.as_ref()).refresh_seconds * 1000.0;
+      }
+
+      Ok((Arc::new(CachedManifest { settings: manifest.settings, view: Arc::new(view) }), bytes.len() as u64))
    }
 }
 

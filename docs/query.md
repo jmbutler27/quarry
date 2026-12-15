@@ -446,6 +446,8 @@ again.
 `settings` of the cached manifest (default 60, allowed 1–900; [Builder](builder.md) lists
 every setting). For each index, a worker caches the newest epoch that it has seen, the
 manifest of that epoch, and the time when it last confirmed that the epoch was the newest.
+A worker keeps at most `manifest_cache_bytes` of manifests (64 MiB by default, by their
+stored size), and reads a manifest again when it needs one that it dropped.
 
    1. **Choose the epoch.** If the worker confirmed the cached epoch less than
       `refreshSeconds` ago, use the cached epoch. If not, list `log/` on the durable tier.
