@@ -13,6 +13,7 @@ pub mod ids;
 pub mod js_math;
 pub mod manifest;
 pub mod metrics;
+pub mod mirror;
 pub mod producer;
 pub mod query;
 pub mod schema;
