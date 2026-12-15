@@ -219,10 +219,15 @@ impl Engine {
             role,
          })
       });
+      // Queries look terms up in the shared dictionary for the segments it covers, so
+      // those segments' own dictionaries are never read.
+      let covered: Vec<&String> = view.shared_dictionary.iter().flat_map(|shared| &shared.segments).collect();
       let segments = view.segments.iter().flat_map(|segment| {
          let folder = get_segment_prefix(index_id, &segment.id);
+         let is_covered = covered.contains(&&segment.id);
+         let is_read = move |path: &String| !is_covered || (*path != segment.dict.blocks && *path != segment.dict.index);
 
-         segment.list_query_objects().into_iter().map(move |(path, bytes, role)| QueryObject {
+         segment.list_query_objects().into_iter().filter(move |(path, _, _)| is_read(path)).map(move |(path, bytes, role)| QueryObject {
             key: format!("{folder}{path}"),
             bytes: Some(bytes),
             role,

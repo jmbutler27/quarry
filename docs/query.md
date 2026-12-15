@@ -311,7 +311,9 @@ deployment can make a worker copy those indexes before their queries arrive.
 
    * **The host names the indexes.** `Engine::list_query_objects` lists the serving-tier
      objects that a query of the newest epoch of an index can read. It gives the size and
-     role of each object (small, dictionary, postings, and so on) from the manifest. The
+     role of each object (small, dictionary, postings, and so on) from the manifest. It
+     leaves out the dictionary of each segment that the epoch's shared dictionary
+     covers, because queries look up those segments' terms in the shared dictionary. The
      host seeds the local replica with these objects (`ReplicaStore::seed`), most wanted
      first. Seeded copies go before any copy that a read queued. They skip the size
      request when the manifest gave the size. They are pinned: no other copy displaces
