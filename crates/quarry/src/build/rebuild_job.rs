@@ -7,11 +7,12 @@
 //! cuts segments wherever the running unit count reaches `maxSegmentUnits`, and counts sum
 //! the same way, so the single, serial, and parallel modes build the same index.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
 use bytes::Bytes;
+use futures::stream::FuturesUnordered;
 use futures::{StreamExt, TryStreamExt};
 use indexmap::IndexMap;
 use serde::de::DeserializeOwned;
@@ -19,8 +20,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::sync::OnceCell;
 
-use crate::build::builder::{BaseContent, EpochSnapshot, JobContext, JobResult};
-use crate::build::claims::{generate_nonce, LEASE_MARGIN_SECONDS};
+use crate::build::builder::{BaseContent, EpochSnapshot, JobContext, JobResult, TaskRun};
+use crate::build::claims::generate_nonce;
 use crate::build::corpus_counter::{CorpusCounter, CounterState};
 use crate::build::delete_versions::{DeleteVersions, FilterDelete, IdDelete};
 use crate::build::delta::{
@@ -33,13 +34,14 @@ use crate::build::merge::{add_shared_dictionary, for_each_live_document};
 use crate::build::quarantine::{REASON_BUILD_FAILURE, REASON_EMPTYING_REPLACE};
 use crate::build::segment_writer::{is_term_key_collision, write_segment, PairWords, SegmentDocument, SegmentWriteOptions, SourceRef};
 use crate::build::settings::IndexSettings;
+use crate::build::task_attempts::{create_marker, get_attempt_lease_millis, list_attempts, read_attempts, record_failure, TaskAttempts};
 use crate::errors::{QuarryError, Result};
 use crate::ids::ksuid::{generate_ksuid, SystemRandom};
 use crate::manifest::manifest::get_log_key;
 use crate::manifest::segment_entry::{get_segment_entry_json, SegmentEntry, SegmentKind};
 use crate::producer::format::{CommitKind, ParsedOperation};
 use crate::schema::index_schema::{get_schema_hash, list_pair_variants, FieldDefinition, IndexSchema, Unit};
-use crate::storage::blob_store::{BlobStore, ListEntry, PutResult};
+use crate::storage::blob_store::{BlobStore, PutResult};
 use crate::storage::create_with_confirmation::create_with_confirmation;
 
 /// About how many bytes of parts one scan, statistics, or pairs task reads. Tasks are cut
@@ -130,6 +132,11 @@ pub struct RebuildTask {
    pub index: usize,
    #[serde(default, skip_serializing_if = "Option::is_none")]
    pub salt: Option<u32>,
+
+   /// A name of this run of the task, which its attempt marker records, so that the
+   /// coordinator can tell which attempt failed.
+   #[serde(default, skip_serializing_if = "Option::is_none")]
+   pub runner: Option<String>,
 }
 
 impl RebuildTask {
@@ -170,13 +177,6 @@ pub enum MergeJobStatus {
    Rejected,
 }
 
-/// Get the lease of a task attempt (docs/builder.md#attempts-and-rejection). A marker does
-/// not record its runner's `limitSeconds`, so the lease takes their bound,
-/// `maxMergeSeconds`: an attempt that can still be running never counts as failed.
-fn get_attempt_lease_millis(settings: &IndexSettings) -> i64 {
-   ((settings.max_merge_seconds + LEASE_MARGIN_SECONDS) * 1000.0) as i64
-}
-
 /// Find where the merge job on an epoch stands. A rejected merge has no transaction to
 /// quarantine, so this answers the builder's choice of work before it opens the job.
 pub async fn get_merge_job_status(
@@ -195,39 +195,10 @@ pub async fn get_merge_job_status(
       return Ok(MergeJobStatus::NotStarted);
    }
 
-   let attempts = count_failed_attempts_in(&folder, &entries, now, get_attempt_lease_millis(settings));
-   let is_rejected = attempts.iter().any(|(name, &count)| count >= limit && !keys.contains(&get_output_key_of(&folder, name)));
+   let attempts = read_attempts(&folder, &entries, now, get_attempt_lease_millis(settings));
+   let is_rejected = attempts.iter().any(|(name, attempts)| attempts.failed >= limit && !keys.contains(&get_output_key_of(&folder, name)));
 
    Ok(if is_rejected { MergeJobStatus::Rejected } else { MergeJobStatus::InProgress })
-}
-
-/// Count each task's attempt markers whose lease has passed among a job folder's objects,
-/// by task name. As for a claim, the age is the builder's clock minus the marker's storage
-/// time, so no builder compares its clock with another's. A marker inside its lease can
-/// belong to a runner that is still at work, so it is no sign of a failure.
-fn count_failed_attempts_in(folder: &str, entries: &[ListEntry], now: i64, lease_millis: i64) -> HashMap<String, u32> {
-   let prefix = format!("{folder}attempts/");
-   let mut counts = HashMap::new();
-   let expired = entries.iter().filter(|entry| now - entry.last_modified >= lease_millis);
-
-   for key in expired.filter_map(|entry| entry.key.strip_prefix(&prefix)) {
-      *counts.entry(get_attempt_task_name(key).to_string()).or_insert(0) += 1;
-   }
-
-   counts
-}
-
-/// List the tasks that a runner holds: those with an attempt marker inside its lease.
-fn list_held_tasks_in(folder: &str, entries: &[ListEntry], now: i64, lease_millis: i64) -> HashSet<String> {
-   let prefix = format!("{folder}attempts/");
-   let live = entries.iter().filter(|entry| now - entry.last_modified < lease_millis);
-
-   live.filter_map(|entry| entry.key.strip_prefix(&prefix)).map(|key| get_attempt_task_name(key).to_string()).collect()
-}
-
-/// The task name of an attempt marker's key after `attempts/`: `{task}-{nnn}.json`.
-fn get_attempt_task_name(key: &str) -> &str {
-   key.rsplit_once('-').map_or("", |(name, _)| name)
 }
 
 /// The output key of the task a name (`{stage}-{salt}-{index}`) identifies.
@@ -649,6 +620,7 @@ impl<'a> RebuildJob<'a> {
          stage,
          index,
          salt,
+         runner: None,
       }
    }
 
@@ -678,17 +650,16 @@ impl<'a> RebuildJob<'a> {
          return Ok(Progress::Tasks(tasks));
       };
 
-      let entries = list_all(store.as_ref(), &format!("{}attempts/", self.folder), None, None).await?.entries;
-      let (now, lease_millis) = (self.ctx.clock.now(), get_attempt_lease_millis(self.ctx.settings));
-      let attempts = count_failed_attempts_in(&self.folder, &entries, now, lease_millis);
-      let held = list_held_tasks_in(&self.folder, &entries, now, lease_millis);
+      let entries = list_attempts(store.as_ref(), &self.folder, None).await?;
+      let attempts = read_attempts(&self.folder, &entries, self.ctx.clock.now(), get_attempt_lease_millis(self.ctx.settings));
+      let find = |task: &RebuildTask| attempts.get(&task.get_name()).copied().unwrap_or_default();
       let limit = self.get_failure_limit();
 
-      if tasks.iter().any(|task| attempts.get(&task.get_name()).is_some_and(|&count| count >= limit)) {
+      if tasks.iter().any(|task| find(task).failed >= limit) {
          return Ok(Progress::Rejected(self.reject(REASON_BUILD_FAILURE)));
       }
 
-      let free: Vec<RebuildTask> = tasks.into_iter().filter(|task| !held.contains(&task.get_name())).collect();
+      let free: Vec<RebuildTask> = tasks.into_iter().filter(|task| !find(task).is_held).collect();
 
       Ok(if free.is_empty() { Progress::Held } else { Progress::Tasks(free) })
    }
@@ -776,26 +747,19 @@ impl<'a> RebuildJob<'a> {
          return Ok(Some(0));
       };
 
-      let prefix = format!("{}attempts/{}-", self.folder, task.get_name());
-      let entries = list_all(store.as_ref(), &prefix, None, None).await?.entries;
-      let lease_millis = get_attempt_lease_millis(self.ctx.settings);
+      let name = task.get_name();
+      let entries = list_attempts(store.as_ref(), &self.folder, Some(&name)).await?;
       let now = self.ctx.clock.now();
+      let attempts: TaskAttempts =
+         read_attempts(&self.folder, &entries, now, get_attempt_lease_millis(self.ctx.settings)).remove(&name).unwrap_or_default();
 
-      if entries.iter().any(|entry| now - entry.last_modified < lease_millis) {
+      if attempts.is_held {
          return Ok(None);
       }
 
-      let attempt = entries.len() as u32;
-      let key = format!("{prefix}{attempt:03}.json");
+      let is_created = create_marker(store.as_ref(), &self.folder, &name, attempts.markers, now, task.runner.as_deref()).await?;
 
-      // The nonce keeps two runners' markers from sharing their bytes, so that create
-      // with confirmation never takes another runner's marker as its own. It comes from
-      // the system, not the job's source, so the outputs do not depend on the attempts.
-      let marker = serde_json::json!({ "attempt": attempt, "nonce": generate_nonce(&SystemRandom), "startedAt": now });
-      let body = Bytes::from(serde_json::to_vec(&marker).map_err(QuarryError::other)?);
-      let is_created = create_with_confirmation(store.as_ref(), &key, body).await? == PutResult::Created;
-
-      Ok(is_created.then_some(attempt))
+      Ok(is_created.then_some(attempts.markers))
    }
 
    /// Run one task and store its output.
@@ -1518,6 +1482,7 @@ impl<'a> RebuildJob<'a> {
    async fn advance(&self, mode: RebuildMode, phases: &mut IndexMap<String, f64>) -> Result<Option<Progress>> {
       let started = self.ctx.clock.now();
       let mut ran = 0usize;
+      let mut idle: Option<Vec<String>> = None;
 
       loop {
          // Without this check, the runners of a stale job's tasks do nothing, and the
@@ -1534,7 +1499,17 @@ impl<'a> RebuildJob<'a> {
          let stage_started = self.ctx.clock.now();
 
          match mode {
-            RebuildMode::Parallel => self.run_parallel(&tasks).await?,
+            RebuildMode::Parallel => {
+               let names: Vec<String> = tasks.iter().map(RebuildTask::get_name).collect();
+
+               // Workers took the same tasks before, and left no output and no failure. One of
+               // an earlier version does that for a task that it takes for held by another.
+               if idle.as_ref() == Some(&names) {
+                  return Ok(None);
+               }
+
+               idle = (!self.run_parallel(tasks).await?).then_some(names);
+            }
             RebuildMode::Serial => {
                for task in &tasks {
                   if ran > 0 && self.ctx.clock.now() - started >= self.ctx.rebuild_budget_millis {
@@ -1575,15 +1550,81 @@ impl<'a> RebuildJob<'a> {
       Ok(output.is_some_and(|output| output.collision))
    }
 
-   async fn run_parallel(&self, tasks: &[RebuildTask]) -> Result<()> {
-      if let Some(result) = self.ctx.host.run_rebuild_tasks(tasks).await {
-         return result;
+   /// Returns whether a task failed, and can be tried again.
+   async fn run_parallel(&self, tasks: Vec<RebuildTask>) -> Result<bool> {
+      let workers = self.ctx.host.count_task_workers();
+
+      if workers > 0 {
+         return self.run_on_workers(tasks, workers).await;
       }
 
       let concurrency = if tasks[0].stage == RebuildStage::Write { 1 } else { LOCAL_REBUILD_CONCURRENCY };
 
       futures::stream::iter(tasks.iter()).map(|task| self.run_task(task)).buffer_unordered(concurrency).try_collect::<Vec<()>>().await?;
-      Ok(())
+      Ok(false)
+   }
+
+   /// Run the tasks of a stage on the host's workers, `workers` at once. A task that fails
+   /// stops no other, and is tried again at once when its attempts allow it. When the host
+   /// must stop, no more tasks start, and the ones that run are waited for. Returns whether a
+   /// task failed.
+   async fn run_on_workers(&self, tasks: Vec<RebuildTask>, workers: usize) -> Result<bool> {
+      let stage = tasks[0].stage;
+      let host = self.ctx.host;
+      let mut waiting: VecDeque<RebuildTask> = tasks.into();
+      let mut running = FuturesUnordered::new();
+      let mut stopped: Option<QuarryError> = None;
+      let mut has_failed = false;
+
+      loop {
+         while stopped.is_none() && running.len() < workers && !waiting.is_empty() {
+            if let Err(err) = host.check_task_time(stage) {
+               stopped = Some(err);
+               break;
+            }
+
+            if let Some(task) = waiting.pop_front() {
+               let task = RebuildTask { runner: Some(generate_nonce(&SystemRandom)), ..task };
+
+               running.push(async move {
+                  let run = host.run_rebuild_task(&task).await;
+
+                  (task, run)
+               });
+            }
+         }
+
+         let Some((task, run)) = running.next().await else {
+            break;
+         };
+
+         has_failed |= matches!(run, TaskRun::Failed);
+
+         match run {
+            TaskRun::Done => {}
+            TaskRun::Unknown(err) => stopped = stopped.or(Some(err)),
+            TaskRun::Failed => match self.record_failure(&task).await {
+               // The job is rejected at the next look, so nothing more of it is worth a worker.
+               Ok(attempts) if attempts.failed >= self.get_failure_limit() => waiting.clear(),
+               Ok(attempts) if !attempts.is_held => waiting.push_front(task),
+               Ok(_) => {}
+               Err(err) => stopped = stopped.or(Some(err)),
+            },
+         }
+      }
+
+      stopped.map_or_else(|| host.finish_stage(stage), Err)?;
+      Ok(has_failed)
+   }
+
+   async fn record_failure(&self, task: &RebuildTask) -> Result<TaskAttempts> {
+      let Outputs::Stored(store) = &self.outputs else {
+         return Ok(TaskAttempts::default());
+      };
+      let runner = task.runner.as_deref().unwrap_or_default();
+      let lease_millis = get_attempt_lease_millis(self.ctx.settings);
+
+      record_failure(store.as_ref(), &self.folder, &task.get_name(), runner, self.ctx.clock.now(), lease_millis).await
    }
 }
 
@@ -1639,7 +1680,7 @@ pub async fn run_merge(ctx: &JobContext<'_>, mode: RebuildMode) -> Result<JobRes
 }
 
 /// Run one stored task of a transaction's job: the entry point for the workers a host's
-/// `run_rebuild_tasks` fans out to.
+/// `run_rebuild_task` gives a task to.
 pub async fn run_task(ctx: &JobContext<'_>, transaction: &PendingTransaction, task: &RebuildTask) -> Result<()> {
    RebuildJob::open(ctx, Some(transaction), true)?.run_task(task).await
 }
@@ -1672,6 +1713,7 @@ mod tests {
          stage: RebuildStage::Write,
          index: 2,
          salt: Some(1),
+         runner: None,
       };
 
       assert_eq!(task.get_name(), "write-1-000002");
@@ -1923,33 +1965,28 @@ mod tests {
             true
          }
 
-         async fn run_rebuild_tasks(&self, tasks: &[RebuildTask]) -> Option<Result<()>> {
-            // Each task runs on a thread of its own, as on a worker, which also spares
-            // this future from holding the task's.
-            let run = |task: RebuildTask| {
-               std::thread::scope(|scope| {
-                  scope
-                     .spawn(|| {
-                        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+         fn count_task_workers(&self) -> usize {
+            1
+         }
 
-                        runtime.block_on(self.builder.run_rebuild_task(task))
-                     })
-                     .join()
-                     .unwrap()
-               })
-            };
+         async fn run_rebuild_task(&self, task: &RebuildTask) -> TaskRun {
+            assert!(task.is_merge());
 
-            for task in tasks {
-               assert!(task.is_merge());
+            // The task runs on a thread of its own, as on a worker, which also spares this
+            // future from holding the task's.
+            let run = std::thread::scope(|scope| {
+               scope
+                  .spawn(|| {
+                     let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
 
-               if let Err(err) = run(task.clone()) {
-                  return Some(Err(err));
-               }
+                     runtime.block_on(self.builder.run_rebuild_task(task.clone()))
+                  })
+                  .join()
+                  .unwrap()
+            });
 
-               self.tasks.fetch_add(1, Ordering::SeqCst);
-            }
-
-            Some(Ok(()))
+            self.tasks.fetch_add(1, Ordering::SeqCst);
+            run.map_or_else(TaskRun::Unknown, |()| TaskRun::Done)
          }
       }
 

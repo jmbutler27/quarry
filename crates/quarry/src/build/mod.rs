@@ -13,4 +13,5 @@ pub mod segment_writer;
 pub mod settings;
 pub mod shared_dictionary_writer;
 pub mod state;
+pub mod task_attempts;
 pub mod word_list_writer;

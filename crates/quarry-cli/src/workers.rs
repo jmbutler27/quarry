@@ -3,10 +3,9 @@
 //! (docs/builder.md#rebuild-modes).
 
 use async_trait::async_trait;
-use futures::stream::{self, TryStreamExt};
-use quarry::build::builder::BuilderHost;
+use quarry::build::builder::{BuilderHost, TaskRun};
 use quarry::build::rebuild_job::RebuildTask;
-use quarry::errors::{QuarryError, Result};
+use quarry::errors::QuarryError;
 
 use crate::{BuildArgs, StorageArgs};
 
@@ -38,22 +37,8 @@ impl WorkerHost {
       WorkerHost { arguments, workers }
    }
 
-   async fn run_one(&self, task: &RebuildTask) -> Result<()> {
-      let program = std::env::current_exe().map_err(QuarryError::other)?;
-      let encoded = serde_json::to_string(task).map_err(QuarryError::other)?;
-      let status = tokio::process::Command::new(program)
-         .args(&self.arguments)
-         .arg("rebuild-task")
-         .arg(&encoded)
-         .status()
-         .await
-         .map_err(QuarryError::other)?;
-
-      if !status.success() {
-         return Err(QuarryError::Other(format!("rebuild task failed: {encoded}")));
-      }
-
-      Ok(())
+   async fn run_child(&self, encoded: &str) -> std::io::Result<std::process::ExitStatus> {
+      tokio::process::Command::new(std::env::current_exe()?).args(&self.arguments).arg("rebuild-task").arg(encoded).status().await
    }
 }
 
@@ -63,8 +48,24 @@ impl BuilderHost for WorkerHost {
       true
    }
 
-   async fn run_rebuild_tasks(&self, tasks: &[RebuildTask]) -> Option<Result<()>> {
-      Some(stream::iter(tasks.iter().map(Ok)).try_for_each_concurrent(self.workers, |task| self.run_one(task)).await)
+   fn count_task_workers(&self) -> usize {
+      self.workers
+   }
+
+   async fn run_rebuild_task(&self, task: &RebuildTask) -> TaskRun {
+      let encoded = match serde_json::to_string(task) {
+         Ok(encoded) => encoded,
+         Err(err) => return TaskRun::Unknown(QuarryError::other(err)),
+      };
+
+      match self.run_child(&encoded).await {
+         Ok(status) if status.success() => TaskRun::Done,
+         Ok(status) => {
+            eprintln!("rebuild task failed with {status}: {encoded}");
+            TaskRun::Failed
+         }
+         Err(err) => TaskRun::Unknown(QuarryError::other(err)),
+      }
    }
 }
 

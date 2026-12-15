@@ -154,7 +154,7 @@ are the same kind of program.
 | `get` | `quarry get <index> <id>…`. **Planned, not built:** `quarry serve` | The same function as `search` |
 | `suggest` | `quarry suggest`, which prints the [rewrites](query.md#suggestions-without-a-search) of one request | The same function as `search` |
 | `build` | `quarry build <index>`, which builds one index once, or `quarry build --watch`, which runs the file-system watcher (or, against remote storage, the poller) plus the sweep and builds every index it is woken for | A Lambda function that commit-record notifications and the scheduled sweep trigger, for deltas within the epoch caps. A replace's rebuild, a merge, and a transaction over the epoch caps can take longer than one invocation. They run as stored tasks in the `parallel` [rebuild mode](builder.md#rebuild-modes) on the same functions. When an invocation returns `inProgress` or fails with [`QuarryYield`](#the-build-host), whatever runs the function starts it again immediately. The sweep resumes any job that stays unfinished |
-| `run_rebuild_task` | `quarry build --rebuild-mode parallel --rebuild-workers <n>`, which runs that many tasks at once in child processes | A function that the build function's `run_rebuild_tasks` hook invokes once per task, so a stage's tasks run on many instances at once |
+| `run_rebuild_task` | `quarry build --rebuild-mode parallel --rebuild-workers <n>`, which runs that many tasks at once in child processes | A function that the build function invokes once per task ([workers](builder.md#workers)), so a stage's tasks run on many instances at once |
 | `gc` | `quarry gc <index>`, which also sweeps the serving tier | A Lambda function that a deployment runs on a schedule, the [gc host](#the-gc-host). Every run also sweeps the serving tier ([data objects](garbage-collection.md#step-3-data-objects)) |
 | `rollback` | `quarry rollback <index> <epoch>`, which runs the [rollback](builder.md#rollback) builder job to restore that epoch | A call of the build function that an operator invokes. The call must run within `maxDeltaSeconds` |
 
@@ -311,6 +311,7 @@ A number that does not parse is the same as an unset variable.
 | `WARM_INDEXES` | Query | None | Comma-separated indexes to copy to the replica as an environment starts, most wanted first; needs `REPLICA_MB` ([warming a new worker](query.md#warming-a-new-worker)) |
 | `WARM_AFTER_MS` | Query | 5000 | How long after each response background copies may run; 0 turns this off |
 | `TASK_FUNCTION` | Build | None | The function that runs stored tasks. A build that reaches a stage of stored tasks fails without it |
+| `MAX_TASKS_IN_FLIGHT` | Build | 100 | The most tasks that one invocation runs at once |
 
 Function failures carry an error type. Every host reports `QuarryError`, and the build,
 gc, and mirror hosts also report `QuarryYield` ([build host](#the-build-host),
@@ -377,9 +378,22 @@ invocation. The event tells the host what to build:
 | An S3 event notification, `{ "Records": [ … ] }` | Builds each index named by a `changes/{indexId}/commits/…` key, and ignores other keys | An array of build records |
 | Anything else, such as a scheduled sweep | Builds every index with a folder under `changes/` | An array of build records |
 
-For every event except a rollback, the host also writes its build records to its log. For
-each task of a stage, the host invokes `TASK_FUNCTION` one time, and it waits for all of
-the tasks.
+For every event except a rollback, the host also writes its build records to its log.
+
+**Workers.** The host invokes `TASK_FUNCTION` for each task of a stage, at most
+`MAX_TASKS_IN_FLIGHT` at once ([workers](builder.md#workers)).
+
+   * **The cap on all builds together** is the reserved concurrency of the task function.
+     Thus a throttled invoke is normal. The host waits, with a random part in each wait,
+     and tries again. That is not a failure of the task. When no worker comes free in the
+     time left, the host [yields](#the-build-host).
+   * **The time left.** The host keeps 1.5 times the time of the longest task of the stage
+     so far, or 12 minutes until one has ended, and starts no task with less. Only the
+     first tasks of an invocation, as many as run at once, always start, so that each
+     invocation makes progress.
+   * **A function error** means that the worker is gone, so the host tries the task
+     [again](builder.md#attempts-and-rejection). It writes the error to its log with
+     `failedTask`.
 
 **A failed index** does not stop the other indexes. After the host tries every index, it
 writes its build records to its log, and it fails the invocation with `QuarryError`. The
@@ -397,7 +411,7 @@ next run.
 
 The build host invokes this function one time per task. The event is the task as the
 builder stored it, and the answer is `{ "ms": <wall time> }`. A failed task is a function
-failure, which fails the stage of the build host.
+failure, and the build host tries the task [again](#the-build-host).
 
 ### The gc host
 

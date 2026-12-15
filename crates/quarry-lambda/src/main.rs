@@ -19,6 +19,7 @@
 
 mod build;
 mod gc;
+mod invocation;
 mod mirror;
 mod query;
 mod task;
@@ -46,6 +47,7 @@ pub struct Settings {
    pub warm_serving: bool,
    pub read_only_serving: bool,
    pub task_function: Option<String>,
+   pub max_tasks_in_flight: usize,
    pub replica_bytes: Option<u64>,
    pub replica_streams: usize,
    pub replica_min_queries: f64,
@@ -139,6 +141,7 @@ fn read_settings() -> Result<Settings, Error> {
       warm_serving: std::env::var("WARM_SERVING").map_or(true, |value| value != "false"),
       read_only_serving: std::env::var("READ_ONLY_SERVING").is_ok_and(|value| value == "true"),
       task_function: std::env::var("TASK_FUNCTION").ok().filter(|name| !name.is_empty()),
+      max_tasks_in_flight: env_or("MAX_TASKS_IN_FLIGHT", 100),
       replica_bytes: env_mb("REPLICA_MB"),
       replica_streams: env_or("REPLICA_STREAMS", 1),
       replica_min_queries: env_or("REPLICA_MIN_QUERIES", 4.0),

@@ -50,7 +50,9 @@ use crate::build::delta::{
 };
 use crate::build::log::{get_commit_record_key, get_commits_prefix, get_index_prefix, get_log_prefix, list_all};
 use crate::build::quarantine::{write_reports, REASON_BUILD_FAILURE, REASON_FUTURE_DATED, REASON_NO_INDEX, REASON_ROLLED_BACK};
-use crate::build::rebuild_job::{self, get_job_folder, get_merge_job_status, MergeJobStatus, RebuildMode, RebuildTask, MERGE_JOB};
+use crate::build::rebuild_job::{
+   self, get_job_folder, get_merge_job_status, MergeJobStatus, RebuildMode, RebuildStage, RebuildTask, MERGE_JOB,
+};
 use crate::build::settings::{apply_settings_change, get_effective_settings, get_stored_settings, IndexSettings, DEFAULT_SETTINGS};
 use crate::build::state::{
    advance_state, get_listing_start_after, get_window_start, is_future_dated, is_in_window, parse_state, serialize_state, HandledCommits,
@@ -293,6 +295,18 @@ impl BuildRecord {
    }
 }
 
+/// How a run of a rebuild task on a worker ended.
+#[derive(Debug)]
+pub enum TaskRun {
+   Done,
+
+   /// The worker failed or died, and does nothing more. The task can be tried again.
+   Failed,
+
+   /// The task did not start, or the worker can still be at it.
+   Unknown(QuarryError),
+}
+
 /// What the host running a builder can do (docs/builder.md#the-builder-loop, step 4).
 #[async_trait]
 pub trait BuilderHost: Send + Sync {
@@ -313,11 +327,28 @@ pub trait BuilderHost: Send + Sync {
       None
    }
 
-   /// Run rebuild tasks at the same time, each through `Engine::run_rebuild_task` on any
-   /// worker. `None` when the host has no such hook, so the builder runs them itself.
-   async fn run_rebuild_tasks(&self, tasks: &[RebuildTask]) -> Option<Result<()>> {
-      let _ = tasks;
-      None
+   /// How many rebuild tasks the host's workers can run at once, or 0 when it has none, so
+   /// the builder runs the tasks itself.
+   fn count_task_workers(&self) -> usize {
+      0
+   }
+
+   /// Run one rebuild task through `Engine::run_rebuild_task` on a worker.
+   async fn run_rebuild_task(&self, task: &RebuildTask) -> TaskRun {
+      TaskRun::Unknown(QuarryError::Other(format!("this host has no worker for the {} stage", task.stage.as_str())))
+   }
+
+   /// Fails when the time that the host has left is too short to start a task of this stage.
+   /// The builder then starts no more, waits for those that run, and stops with this error.
+   fn check_task_time(&self, stage: RebuildStage) -> Result<()> {
+      let _ = stage;
+      Ok(())
+   }
+
+   /// Called when every task of a stage has run. An error stops the builder here.
+   fn finish_stage(&self, stage: RebuildStage) -> Result<()> {
+      let _ = stage;
+      Ok(())
    }
 
    /// Wait between polls while waiting out a delta's claim. Tests replace it to move a
@@ -757,7 +788,7 @@ impl Builder {
    }
 
    /// Run one stored rebuild or merge task; the entry point for the workers a host's
-   /// `run_rebuild_tasks` fans out to.
+   /// `run_rebuild_task` gives a task to.
    pub async fn run_rebuild_task(&self, task: RebuildTask) -> Result<()> {
       assert_valid_index_id(&task.index_id)?;
 
@@ -1661,6 +1692,7 @@ fn get_epoch_segments(snapshot: Option<&EpochSnapshot>, content: &DeltaContent) 
 mod tests {
    use super::*;
    use crate::build::claims::{create_claim, get_claims_prefix, ClaimContext};
+   use crate::build::task_attempts::{create_marker, RETRY_PAUSE_MILLIS};
    use crate::formats::permissions::Audience;
    use crate::ids::ksuid::Ksuid;
    use crate::producer::format::{Document, FieldValue};
@@ -2036,9 +2068,10 @@ mod tests {
          false
       }
 
-      async fn run_rebuild_tasks(&self, _tasks: &[RebuildTask]) -> Option<Result<()>> {
+      // The builder asks once for each stage.
+      fn count_task_workers(&self) -> usize {
          self.stages.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-         None
+         0
       }
    }
 
@@ -2243,23 +2276,25 @@ mod tests {
          false
       }
 
-      async fn run_rebuild_tasks(&self, tasks: &[RebuildTask]) -> Option<Result<()>> {
-         let runs = tasks.iter().map(|task| {
-            let (worker, task) = (self.worker.clone(), task.clone());
+      fn count_task_workers(&self) -> usize {
+         100
+      }
 
-            // Each task runs on a thread of its own, as each runs in its own invocation.
-            tokio::task::spawn_blocking(move || {
-               let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+      async fn run_rebuild_task(&self, task: &RebuildTask) -> TaskRun {
+         let (worker, task) = (self.worker.clone(), task.clone());
 
-               runtime.block_on(worker.run_rebuild_task(task))
-            })
+         // Each task runs on a thread of its own, as each runs in its own invocation.
+         let run = tokio::task::spawn_blocking(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+
+            runtime.block_on(worker.run_rebuild_task(task))
          });
-         let results = futures::future::join_all(runs).await;
+         let result = run.await.expect("a task thread panicked");
          let listed = list_all(self.worker.get_durable().as_ref(), "indexes/news/rebuilds/", None, None).await;
          let markers = listed.into_iter().flat_map(|listing| listing.entries).map(|entry| entry.key);
 
          self.markers.lock().unwrap().extend(markers.filter(|key| key.contains("/attempts/")));
-         Some(results.into_iter().map(|result| result.expect("a task thread panicked")).collect::<Result<Vec<()>>>().map(|_| ()))
+         result.map_or_else(TaskRun::Unknown, |()| TaskRun::Done)
       }
 
       async fn sleep_millis(&self, _millis: i64) {
@@ -2288,9 +2323,149 @@ mod tests {
          false
       }
 
-      async fn run_rebuild_tasks(&self, _tasks: &[RebuildTask]) -> Option<Result<()>> {
-         Some(Err(QuarryError::Other("the task ran out of memory".to_string())))
+      fn count_task_workers(&self) -> usize {
+         1
       }
+
+      async fn run_rebuild_task(&self, _task: &RebuildTask) -> TaskRun {
+         TaskRun::Failed
+      }
+   }
+
+   /// Workers that die: the first runs of chosen tasks mark their attempt, or do not get
+   /// that far, and end with no output.
+   struct DyingHost {
+      inner: FanOutHost,
+      workers: usize,
+
+      /// By the stage and the index of a task, how many of its runs die.
+      deaths: std::sync::Mutex<std::collections::HashMap<(RebuildStage, usize), u32>>,
+      marks_first: bool,
+      folder: String,
+      running: std::sync::atomic::AtomicUsize,
+      most_running: std::sync::atomic::AtomicUsize,
+      runs: std::sync::Mutex<Vec<(RebuildStage, usize)>>,
+   }
+
+   impl DyingHost {
+      fn new(harness: &Harness, folder: String, workers: usize, deaths: &[(RebuildStage, usize, u32)], marks_first: bool) -> DyingHost {
+         DyingHost {
+            inner: FanOutHost { worker: Arc::new(harness.builder("build-task", Arc::new(UnlimitedHost))), markers: Markers::default() },
+            workers,
+            deaths: std::sync::Mutex::new(deaths.iter().map(|(stage, index, count)| ((*stage, *index), *count)).collect()),
+            marks_first,
+            folder,
+            running: Default::default(),
+            most_running: Default::default(),
+            runs: Default::default(),
+         }
+      }
+
+      fn count_runs(&self, stage: RebuildStage, index: usize) -> usize {
+         self.runs.lock().unwrap().iter().filter(|run| **run == (stage, index)).count()
+      }
+   }
+
+   #[async_trait]
+   impl BuilderHost for DyingHost {
+      fn can_merge(&self) -> bool {
+         true
+      }
+
+      fn can_merge_in_process(&self) -> bool {
+         false
+      }
+
+      fn count_task_workers(&self) -> usize {
+         self.workers
+      }
+
+      async fn run_rebuild_task(&self, task: &RebuildTask) -> TaskRun {
+         use std::sync::atomic::Ordering::SeqCst;
+
+         let key = (task.stage, task.index);
+         let is_dying = self.deaths.lock().unwrap().get_mut(&key).is_some_and(|left| {
+            let is_dying = *left > 0;
+
+            *left = left.saturating_sub(1);
+            is_dying
+         });
+
+         self.runs.lock().unwrap().push(key);
+         self.most_running.fetch_max(self.running.fetch_add(1, SeqCst) + 1, SeqCst);
+
+         let run = match is_dying {
+            true => {
+               if self.marks_first {
+                  let store = self.inner.worker.get_durable().as_ref();
+                  let name = format!("{}-n-{:06}", task.stage.as_str(), task.index);
+                  let attempt = self.count_runs(task.stage, task.index) as u32 - 1;
+
+                  assert!(create_marker(store, &self.folder, &name, attempt, 0, task.runner.as_deref()).await.unwrap());
+               }
+               TaskRun::Failed
+            }
+            false => self.inner.run_rebuild_task(task).await,
+         };
+
+         self.running.fetch_sub(1, SeqCst);
+         run
+      }
+   }
+
+   /// An index with a merge due over four segments, which is four statistics tasks.
+   async fn make_wide_merge() -> (Harness, String) {
+      let harness = Harness::new();
+
+      harness.replace().await;
+      harness.build("build-a").await;
+
+      for name in ["b", "c", "d"] {
+         harness.clock.advance(1_000);
+         harness.write(&[(name, "c-1")], &[]).await;
+         harness.builder("build-f", Arc::new(FunctionHost::default())).build("news").await.unwrap();
+      }
+
+      assert_eq!(harness.newest().await.manifest.segments.len(), 4);
+      (harness, "indexes/news/rebuilds/merge/000000000004/".to_string())
+   }
+
+   #[tokio::test]
+   async fn a_worker_that_dies_is_tried_again_at_once_and_stops_no_other_task() {
+      for marks_first in [true, false] {
+         let (harness, folder) = make_wide_merge().await;
+         let host = Arc::new(DyingHost::new(&harness, folder, 2, &[(RebuildStage::Statistics, 1, 1)], marks_first));
+         let records = harness.builder("build-m", host.clone()).build("news").await.unwrap();
+
+         // The clock never moved, so no lease ended.
+         assert_eq!(records[0].kind, Some(EpochKind::Merge), "{records:?}");
+         assert_eq!(records[0].outcome, BuildOutcome::Committed);
+         assert_eq!((0..4).map(|index| host.count_runs(RebuildStage::Statistics, index)).collect::<Vec<_>>(), [1, 2, 1, 1]);
+         assert_eq!(host.most_running.load(std::sync::atomic::Ordering::SeqCst), 2);
+      }
+   }
+
+   #[tokio::test]
+   async fn a_task_whose_workers_keep_dying_still_meets_the_failure_limit() {
+      let (harness, folder) = make_wide_merge().await;
+      let host = Arc::new(DyingHost::new(&harness, folder.clone(), 2, &[(RebuildStage::Statistics, 1, 9)], true));
+      let builder = harness.builder("build-m", host.clone());
+
+      // Two quick attempts, and then the third one waits. Every other task is done.
+      assert_eq!(outcomes(&builder.build("news").await.unwrap()), vec![(BuildOutcome::InProgress, Some(EpochKind::Merge))]);
+      assert_eq!((0..4).map(|index| host.count_runs(RebuildStage::Statistics, index)).collect::<Vec<_>>(), [1, 2, 1, 1]);
+      assert_eq!(outcomes(&builder.build("news").await.unwrap()), vec![(BuildOutcome::InProgress, Some(EpochKind::Merge))]);
+      assert_eq!(host.count_runs(RebuildStage::Statistics, 1), 2);
+
+      // The third failure is the limit, and suspends merges.
+      harness.clock.advance(RETRY_PAUSE_MILLIS);
+
+      let records = builder.build("news").await.unwrap();
+
+      assert_eq!(host.count_runs(RebuildStage::Statistics, 1), 3);
+      assert_eq!(outcomes(&records), vec![(BuildOutcome::NothingPending, None)]);
+      assert!(records[0].merge.triggered);
+      assert_eq!(harness.newest().await.epoch, 4);
    }
 
    #[tokio::test]
@@ -2459,7 +2634,11 @@ mod tests {
          false
       }
 
-      async fn run_rebuild_tasks(&self, tasks: &[RebuildTask]) -> Option<Result<()>> {
+      fn count_task_workers(&self) -> usize {
+         self.inner.count_task_workers()
+      }
+
+      async fn run_rebuild_task(&self, task: &RebuildTask) -> TaskRun {
          let rollback = self.rollback.clone();
 
          if !self.is_done.swap(true, std::sync::atomic::Ordering::SeqCst) {
@@ -2472,7 +2651,7 @@ mod tests {
             assert_eq!(rolled.await.unwrap().unwrap().outcome, BuildOutcome::Committed);
          }
 
-         self.inner.run_rebuild_tasks(tasks).await
+         self.inner.run_rebuild_task(task).await
       }
    }
 

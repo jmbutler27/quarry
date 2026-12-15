@@ -25,3 +25,6 @@ rustls = { version = "0.23", default-features = false, features = [ "ring", "std
 serde = { version = "1", features = [ "derive" ] }
 serde_json = { version = "1", features = [ "preserve_order", "float_roundtrip" ] }
 tokio = { version = "1", features = [ "macros", "rt", "rt-multi-thread", "sync", "time" ] }
+
+[dev-dependencies]
+tokio = { version = "1", features = [ "test-util" ] }

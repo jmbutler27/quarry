@@ -1,7 +1,7 @@
 //! The build coordinator: builds each index its event names until nothing is due, and
 //! returns the build records. A parallel rebuild's or merge's stored tasks each run in
-//! their own invocation of the task function, every task of a stage at once; the builder
-//! then commits here.
+//! their own invocation of the task function, up to `MAX_TASKS_IN_FLIGHT` at once; the
+//! builder then commits here.
 //!
 //! A rebuild or merge can outlast one invocation, so the coordinator yields, failing with
 //! the error type `QuarryYield`, before work it might not finish in the time left. The
@@ -13,31 +13,26 @@
 //! index); or anything else, such as a scheduled sweep, which wakes every index with a
 //! change folder.
 
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, SystemTime};
+use std::time::SystemTime;
 
-use async_trait::async_trait;
-use aws_sdk_lambda::primitives::Blob;
-use futures::future::try_join_all;
 use lambda_runtime::{Diagnostic, LambdaEvent};
 use quarry::build::builder::BuilderHost;
 use quarry::build::log::list_all;
-use quarry::build::rebuild_job::{RebuildMode, RebuildTask};
+use quarry::build::rebuild_job::RebuildMode;
 use quarry::engine::{Engine, EngineOptions};
-use quarry::errors::{QuarryError, Result};
+use quarry::errors::Result;
 use quarry::storage::blob_store::BlobStore;
 use quarry::storage::s3_blob_store::S3BlobStore;
 use quarry::storage::s3_client::make_s3_client;
 use serde::Deserialize;
-use serde_json::{json, Value};
+use serde_json::Value;
+use tokio::time::Instant;
 
+use crate::invocation::{Invocation, LambdaInvoker, TaskInvoker};
 use crate::walk::{list_notified_indexes, YIELD_ERROR};
 use crate::{diagnostic, failure, Settings};
 
-/// A segment write stage takes up to about 11 minutes; a commit, a few.
-const STAGE_RESERVE: Duration = Duration::from_secs(12 * 60);
-const COMMIT_RESERVE: Duration = Duration::from_secs(8 * 60);
 const CHANGES_PREFIX: &str = "changes/";
 
 /// An operator's rollback, `{rollback: {index, epoch}}`, which runs as a build call.
@@ -50,88 +45,10 @@ struct RollbackEvent {
 pub struct BuildHost {
    durable: Arc<dyn BlobStore>,
    serving: Arc<dyn BlobStore>,
-   lambda: aws_sdk_lambda::Client,
-   task_function: Option<String>,
+   invoker: Option<Arc<dyn TaskInvoker>>,
+   max_tasks: usize,
    max_segment_units: Option<u64>,
    has_one_bucket: bool,
-}
-
-/// The builder's view of one invocation: how long it has left, and the task function
-/// that runs a stage's tasks.
-struct Invocation {
-   lambda: aws_sdk_lambda::Client,
-   task_function: Option<String>,
-   deadline: SystemTime,
-   stages_run: AtomicUsize,
-   yielded: AtomicBool,
-}
-
-impl Invocation {
-   fn remaining(&self) -> Duration {
-      self.deadline.duration_since(SystemTime::now()).unwrap_or(Duration::ZERO)
-   }
-
-   fn yield_now(&self, message: String) -> QuarryError {
-      self.yielded.store(true, Ordering::SeqCst);
-      QuarryError::Other(message)
-   }
-
-   async fn run_task(&self, function: &str, task: &RebuildTask) -> Result<()> {
-      let payload = serde_json::to_vec(task).map_err(QuarryError::other)?;
-      let output = self
-         .lambda
-         .invoke()
-         .function_name(function)
-         .payload(Blob::new(payload))
-         .send()
-         .await
-         .map_err(|err| QuarryError::Other(format!("cannot invoke {function}: {}", aws_sdk_lambda::error::DisplayErrorContext(err))))?;
-
-      if output.function_error().is_some() {
-         let body = output.payload().map(|payload| String::from_utf8_lossy(payload.as_ref()).into_owned()).unwrap_or_default();
-         let task = serde_json::to_string(task).unwrap_or_default();
-
-         return Err(QuarryError::Other(format!("rebuild task failed: {task} {body}")));
-      }
-
-      Ok(())
-   }
-
-   async fn run_stage(&self, tasks: &[RebuildTask]) -> Result<()> {
-      let stage = tasks.first().map_or("", |task| task.stage.as_str());
-      let function = self.task_function.as_deref().ok_or_else(|| QuarryError::Other("TASK_FUNCTION is not set".to_string()))?;
-
-      if self.stages_run.load(Ordering::SeqCst) > 0 && self.remaining() < STAGE_RESERVE {
-         return Err(self.yield_now(format!("leaving the {stage} stage to the next invocation")));
-      }
-
-      println!("{}", json!({ "stage": stage, "tasks": tasks.len(), "remainingMs": self.remaining().as_millis() as u64 }));
-      try_join_all(tasks.iter().map(|task| self.run_task(function, task))).await?;
-      self.stages_run.fetch_add(1, Ordering::SeqCst);
-
-      if self.remaining() < COMMIT_RESERVE {
-         return Err(self.yield_now(format!("leaving what follows the {stage} stage to the next invocation")));
-      }
-
-      Ok(())
-   }
-}
-
-#[async_trait]
-impl BuilderHost for Invocation {
-   fn can_merge(&self) -> bool {
-      true
-   }
-
-   // A merge can need more than one invocation's time, so it runs here as stored tasks
-   // that resume across invocations, as replaces and oversized transactions do.
-   fn can_merge_in_process(&self) -> bool {
-      false
-   }
-
-   async fn run_rebuild_tasks(&self, tasks: &[RebuildTask]) -> Option<Result<()>> {
-      Some(self.run_stage(tasks).await)
-   }
 }
 
 /// The index a commit record's key belongs to: the second path segment, when the third
@@ -150,11 +67,15 @@ impl BuildHost {
       let client = make_s3_client(None).await;
       let config = aws_config::load_defaults(aws_config::BehaviorVersion::latest()).await;
 
+      let client_of_lambda = aws_sdk_lambda::Client::new(&config);
+      let invoker =
+         settings.task_function.map(|function| -> Arc<dyn TaskInvoker> { Arc::new(LambdaInvoker { client: client_of_lambda, function }) });
+
       BuildHost {
          durable: Arc::new(S3BlobStore::new(client.clone(), settings.durable_bucket)),
          serving: Arc::new(S3BlobStore::new(client, settings.serving_bucket)),
-         lambda: aws_sdk_lambda::Client::new(&config),
-         task_function: settings.task_function,
+         invoker,
+         max_tasks: settings.max_tasks_in_flight,
          max_segment_units: settings.max_segment_units,
          has_one_bucket: settings.has_one_bucket,
       }
@@ -176,13 +97,8 @@ impl BuildHost {
    }
 
    pub async fn handle(&self, event: LambdaEvent<Value>) -> std::result::Result<Value, Diagnostic> {
-      let invocation = Arc::new(Invocation {
-         lambda: self.lambda.clone(),
-         task_function: self.task_function.clone(),
-         deadline: event.context.deadline(),
-         stages_run: AtomicUsize::new(0),
-         yielded: AtomicBool::new(false),
-      });
+      let time = event.context.deadline().duration_since(SystemTime::now()).unwrap_or_default();
+      let invocation = Arc::new(Invocation::new(self.invoker.clone(), self.max_tasks, Instant::now() + time));
       let host: Arc<dyn BuilderHost> = invocation.clone();
       let engine = Engine::new(EngineOptions {
          host: Some(host),
@@ -210,7 +126,7 @@ impl BuildHost {
       for index in indexes {
          match engine.build(&index).await {
             Ok(built) => records.extend(built.iter().map(|record| serde_json::to_value(record).unwrap_or_default())),
-            Err(err) if invocation.yielded.load(Ordering::SeqCst) => {
+            Err(err) if invocation.has_yielded() => {
                println!("{}", Value::Array(records));
                return Err(diagnostic(YIELD_ERROR, err));
             }
@@ -232,6 +148,8 @@ impl BuildHost {
 
 #[cfg(test)]
 mod tests {
+   use serde_json::json;
+
    use super::*;
 
    #[test]

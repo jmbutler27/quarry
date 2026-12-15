@@ -904,7 +904,7 @@ the host:
 | --- | --- | --- |
 | `single` | Every pass in one invocation, holding nothing between passes but the counts (the default) | The host has no time limit, or the index rebuilds well within one |
 | `serial` | Stored tasks, one at a time; an invocation starts tasks until `rebuild_budget_millis` has passed, then returns `inProgress`, and the next invocation continues | The host has a time limit and the rebuild can take as many invocations as it needs |
-| `parallel` | Stored tasks, every task of a stage at once, through the host's `run_rebuild_tasks` hook, a method of its `BuilderHost` (each task runs as `Engine::run_rebuild_task` on any worker); without that hook, counting tasks run a few at a time in the builder itself and write tasks one at a time, since each holds a slice in memory. The `quarry` command's `--rebuild-workers` option runs that many tasks at once | The rebuild should finish quickly, and the host can run many workers |
+| `parallel` | Stored tasks, many of a stage at once, on the host's [workers](#workers); without workers, counting tasks run a few at a time in the builder itself and write tasks one at a time, since each holds a slice in memory. The `quarry` command's `--rebuild-workers` option runs that many tasks at once | The rebuild should finish quickly, and the host can run many workers |
 
 Every mode builds the same index: the same documents in the same segments, at the same
 ordinals, scored with the same statistics. Thus a deployment can change modes between
@@ -999,7 +999,9 @@ pair-words.json              the common words chosen from the summed statistics
 pairs/{nnnnnn}.json          a pairs task's counts
 counts.json                  the summed counts the write tasks use
 write/{salt}/{nnnnnn}.json   a write task's result for one slice at one salt
-attempts/{task}/{nnn}.json   one task attempt; {task} is the task's output key less .json
+attempts/{task}-{nnn}.json   one task attempt; {task} is {stage}-{salt}-{nnnnnn}, with n
+                                for no salt
+failures/{task}-{nnn}.json   written when the runner of that attempt is known to be gone
 ```
 
 `{nnnnnn}` is the number of the task within its stage, 6 zero-padded digits from `000000`.
@@ -1020,7 +1022,8 @@ with create with confirmation:
 | Pair words | The common words of each pair variant, keyed by field variant, each list sorted |
 | Counts | The sum of every statistics and pairs output, in the same form |
 | Write | `{ "collision": true }` when the slice found a term-key collision at that salt; otherwise `collision` false, `entry`, the segment entry, `keys`, every object key the segment wrote, and `termKeyCollisions` |
-| Attempt | `builder`, the runner's identifier; `nonce`, random hexadecimal, as in a claim; and `limitSeconds`, the time the runner had left when it started, at most `maxMergeSeconds` |
+| Attempt | `attempt`, its number; `nonce`, random hexadecimal, as in a claim; `startedAt`; and `runner`, the random name that the coordinator gave this run of the task |
+| Failure | `runner`, as in the attempt |
 
 The plan selects winners by the version rule over every scan output, in part and index
 order. Then it drops the winners that the delete versions remove. Then it cuts slices
@@ -1032,21 +1035,32 @@ resumes it, so the exact JSON of the outputs is not part of the index format.
 #### Attempts and rejection
 
 Before a runner starts a task, it creates the next attempt marker of the task, as a
-builder creates a claim. The runner lists `attempts/{task}/`:
+builder creates a claim. The runner lists the markers of the task, and their failures:
 
    * If there is no marker, the runner creates `000`.
-   * If the newest marker is younger than its lease, the runner leaves the task to the
-     runner that holds it.
+   * If a marker is younger than its lease and has no failure, the runner leaves the task
+     to the runner that holds it.
    * In all other conditions, the runner creates the next number.
    * A marker that a different runner created first means that the other runner holds the
      task.
 
-The lease of an attempt is its `limitSeconds` plus 300 seconds, so the lease lasts longer
+The lease of an attempt is `maxMergeSeconds` plus 300 seconds, so the lease lasts longer
 than every runner that obeys its own deadline.
 
-An attempt has **failed** when its lease has passed and the task still has no output. When
-any task of a job has `mergeFailureLimit` failed attempts, the job is rejected. The next
-builder that takes the job claims epoch N + 1, writes a quarantine report with reason
+An attempt has **failed** when its lease has passed and the task still has no output, or
+when its failure is written. The coordinator writes the failure when a worker tells that
+it failed, or when the host tells that the worker died. It finds the marker by the name of
+the run. A worker that died before it wrote a marker gets one from the coordinator, so
+that the attempt counts. A worker of version 0.6.0 writes no name, so its lease decides.
+Without an answer, as after a lost connection, the worker can still be at work, so the
+coordinator writes nothing, and the lease decides.
+
+The first retry of a task starts at once. After two failures, the next one waits 5 minutes
+after the last written failure. Otherwise a short fault of storage could use up
+`mergeFailureLimit` in seconds and reject a transaction that is good.
+
+When any task of a job has `mergeFailureLimit` failed attempts, the job is rejected. The
+next builder that takes the job claims epoch N + 1, writes a quarantine report with reason
 `build failure`, and commits an `advance` epoch that records the transaction in `recent`.
 The same is done for a replace whose rebuild claims fail (step 3) and for a transaction
 over the caps whose attempts fail (step 5).
@@ -1075,6 +1089,21 @@ exception is a replace that is first in line, because its rebuild replaces every
 anyway. The builder continues the job, or exits when its host cannot run the tasks of the
 job.
 
+#### Workers
+
+A host can have workers: other processes or functions that each run one task through
+`Engine::run_rebuild_task`. Its `BuilderHost` tells how many can run at once for this
+build (`count_task_workers`), and runs one task on one of them (`run_rebuild_task`). The
+builder keeps that many busy, and starts the next task when one ends.
+
+   * **A task that fails stops no other.** The builder records the
+     [failure](#attempts-and-rejection) and tries the task again.
+   * **The host can stop the stage.** Before each task, the builder asks whether the time
+     that is left covers one more (`check_task_time`). When it does not, the builder
+     starts no more, waits for those that run, and stops. The next invocation goes on from
+     there.
+   * **A host that waits for a free worker** reports no failure for that.
+
 #### Resuming across invocations
 
 A coordinator is the invocation that drives a job. A coordinator keeps nothing between
@@ -1092,11 +1121,9 @@ attempt within its lease:
 
    * **`serial`** runs them one at a time, in task order. It starts tasks until
      `rebuild_budget_millis` has passed since the invocation began.
-   * **`parallel`** gives all of them to the `run_rebuild_tasks` hook of the host. The
-     hook runs each task as `Engine::run_rebuild_task` on any worker. The hook returns
-     when each task has stored its output or failed, or when the budget of the coordinator
-     has passed. The coordinator then lists the stage again. Without the hook, the
-     coordinator itself runs counting tasks a few at a time and write tasks one at a time.
+   * **`parallel`** runs them on the [workers](#workers) of the host, and then lists the
+     stage again. Without workers, the coordinator itself runs counting tasks a few at a
+     time and write tasks one at a time.
 
 In both modes, the invocation stops and returns the build record outcome `inProgress` when
 the budget passes with tasks left, or when a different runner holds every remaining task.
