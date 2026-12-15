@@ -251,8 +251,8 @@ cost. A host whose instances have local disk can wrap the serving tier in a loca
      vector query.
    * **It copies in the background and leaves the network to the queries.** One task
      copies the queued objects, in order. It uses large ranged reads, with only `streams`
-     of them in flight for all the objects together. Thus the copy leaves the network to
-     the queries that run at the same time. Small objects are copied several at once,
+     full of them in flight for all the objects together. Thus the copy leaves the network
+     to the queries that run at the same time. Small objects are copied several at once,
      because each one is a whole request.
    * **It flushes each range to the disk.** The range counts against `streams` until then.
      Thus, on Linux, a copy is whole only when the disk has its data. Otherwise the system
@@ -283,7 +283,7 @@ long-lived process that serves many indexes:
      suffixes and query counts. The objects of a new epoch of a local index go first, then
      the indexes that the host chose, then the indexes that their queries chose. The host
      can pin them.
-   * `count_missing` tells whether an epoch is whole on local disk.
+   * `has_all` tells whether an epoch is whole on local disk.
    * `retain_index` removes the copies that a new epoch no longer needs, or every copy of
      an index.
    * With the eviction order `LeastRecentlyQueried`, the replica makes room by removing
@@ -442,6 +442,26 @@ epoch and nothing else. The worker has already cached most of the segments of a 
 For example, an epoch that adds a delta segment still references the existing base. Thus
 the next queries read only the blocks of the new delta and the new tombstone files. A new
 epoch never causes a new download of the base.
+
+### Copy, then switch
+
+A merge can make every object of an index new. On a worker that keeps the index whole on
+local disk, the first searches of that epoch then read everything from storage. Such a
+host can keep searches on the old epoch until the new one is local too:
+
+   * `Engine::set_local_epoch` tells the engine which epoch of an index is whole on local
+     disk.
+   * When the worker finds a newer epoch, searches that name no epoch stay on the local
+     one. The host copies the objects of the new epoch (`Engine::list_epoch_objects`), and
+     then calls `set_local_epoch` again.
+   * The wait has a limit, `max_switch_delay_millis` (300 seconds by default). It starts
+     when the refresh that found the new epoch was due, so a late refresh does not add to
+     it. After the limit, searches read the newest epoch, from storage where they must.
+   * Searches never go back to an epoch older than one that they have read.
+
+A request that names an epoch gets that epoch ([pinned epochs](#pinned-epochs)). The limit
+is less than every grace period of garbage collection, so the objects of the old epoch are
+still there.
 
 ## Reader protocol
 
