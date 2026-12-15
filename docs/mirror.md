@@ -107,7 +107,8 @@ retries. Start it in two ways:
 
    * **An S3 event notification** of the source bucket, with the prefix `indexes/` and the
      suffix `.json`. The host mirrors the index of each `indexes/{indexId}/log/…` key, and
-     ignores other keys.
+     ignores other keys. SNS or SQS can pass the notification on, for a bucket that has
+     more than one target.
    * **A schedule**, such as every 10 minutes. The host mirrors every index. This finds
      what a lost notification, or a run that failed, left behind.
 

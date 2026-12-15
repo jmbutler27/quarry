@@ -235,6 +235,7 @@ of three forms: inline JSON, `@path` to read a file, or `-` to read standard inp
 | `quarry query <request>` | Runs one search; the request names its index | The response |
 | `quarry get <index> <id>… [--epoch <n>] [--claims <claims>]` | Reads documents by ID, from epoch `<n>` instead of the newest, as a caller with these claims | The documents and versions |
 | `quarry gc <index>` | Collects one index's garbage, and sweeps the serving tier | A collection record |
+| `quarry mirror <index>` or `quarry mirror --all` | Copies the newest epoch of one index, or of every index, to another bucket ([the region mirror](mirror.md#the-command)) | A mirror record for each index |
 | `quarry rollback <index> <epoch>` | Restores an epoch in the retention set as the next epoch | A build record |
 | `quarry load <index> <file>… --schema <path> [--replace-version <n>] [--compress-parts]` | Commits the upserts in JSON Lines files as one replace, to load a test corpus | `{ index, commit, upserts }` |
 | `quarry write <index> [<file>…] [--delete-where <filter>]… [--delete-version <n>] [--compress-parts]` | Commits the upserts in JSON Lines files as one transaction against the live schema, after optional filter deletes | `{ index, commit, upserts, filterDeletes }` |
@@ -272,7 +273,7 @@ The options are:
 
 ## Lambda hosts
 
-The `quarry-lambda` crate builds one `bootstrap` binary for four function hosts.
+The `quarry-lambda` crate builds one `bootstrap` binary for five function hosts.
 `QUARRY_HOST` selects the host. Any value other than these stops the function at startup:
 
 | `QUARRY_HOST` | Host | Does |
@@ -281,6 +282,7 @@ The `quarry-lambda` crate builds one `bootstrap` binary for four function hosts.
 | `build` | [Build host](#the-build-host) | Builds the indexes that its event names, and gives the tasks of a stored-task job to the task function |
 | `task` | [Task host](#the-task-host) | Runs one stored rebuild or merge task |
 | `gc` | [Gc host](#the-gc-host) | Collects the garbage of the index that its event names, or of every index |
+| `mirror` | [Mirror host](mirror.md#the-lambda-host) | Copies new epochs to a bucket in another region. Of the variables below, it reads only `THREADS` |
 
 ### Environment variables
 
@@ -306,9 +308,9 @@ A number that does not parse is the same as an unset variable.
 | `WARM_AFTER_MS` | Query | 5000 | How long after each response background copies may run; 0 turns this off |
 | `TASK_FUNCTION` | Build | None | The function that runs stored tasks. A build that reaches a stage of stored tasks fails without it |
 
-Function failures carry an error type. Every host reports `QuarryError`, and the build and
-gc hosts also report `QuarryYield` ([build host](#the-build-host),
-[gc host](#the-gc-host)).
+Function failures carry an error type. Every host reports `QuarryError`, and the build,
+gc, and mirror hosts also report `QuarryYield` ([build host](#the-build-host),
+[gc host](#the-gc-host), [mirror host](mirror.md#the-lambda-host)).
 
 ### The query host
 

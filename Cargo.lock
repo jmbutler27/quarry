@@ -1832,6 +1832,7 @@ dependencies = [
  "base64 0.22.1",
  "clap",
  "futures",
+ "getrandom 0.4.3",
  "notify",
  "serde",
  "serde_json",

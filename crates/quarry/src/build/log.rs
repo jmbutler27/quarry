@@ -12,6 +12,9 @@ pub use crate::manifest::manifest::{get_epoch_from_log_key, get_log_key};
 
 const COMMIT_RECORD_SUFFIX: &str = ".json";
 
+/// The folder that holds every index's folder.
+pub const INDEXES_PREFIX: &str = "indexes/";
+
 /// Every entry and rolled-up prefix under a listing prefix.
 #[derive(Debug, Clone, Default)]
 pub struct Listing {
@@ -64,6 +67,16 @@ pub fn get_segment_prefix(index_id: &str, segment_id: &str) -> String {
 /// `get_index_prefix`.
 pub fn get_key_index(key: &str) -> Option<&str> {
    key.strip_prefix("indexes/")?.split_once('/').map(|(index, _)| index)
+}
+
+/// The index IDs that have a folder under `root`, such as `indexes/`, in name order.
+pub async fn list_index_ids(store: &dyn BlobStore, root: &str) -> Result<Vec<String>> {
+   let listing = list_all(store, root, None, Some("/")).await?;
+   let ids = listing.prefixes.iter().filter_map(|prefix| prefix.strip_prefix(root)?.strip_suffix('/'));
+   let mut ids: Vec<String> = ids.filter(|id| !id.is_empty()).map(str::to_string).collect();
+
+   ids.sort_unstable();
+   Ok(ids)
 }
 
 /// `indexes/{indexId}/log/`, the commit log.
@@ -138,6 +151,20 @@ mod tests {
       let checksum = crc64nvme_base64(&body);
 
       store.put_if_absent(key, body, &checksum).await.unwrap();
+   }
+
+   #[tokio::test]
+   async fn lists_index_ids_in_name_order() {
+      let store = MemoryBlobStore::new();
+
+      for key in
+         ["indexes/notes/log/1.json", "indexes/articles/log/1.json", "indexes/articles/state/1.json", "changes/books/commits/1.json"]
+      {
+         put(&store, key, b"{}").await;
+      }
+
+      assert_eq!(list_index_ids(&store, INDEXES_PREFIX).await.unwrap(), ["articles", "notes"]);
+      assert_eq!(list_index_ids(&store, "changes/").await.unwrap(), ["books"]);
    }
 
    #[tokio::test]

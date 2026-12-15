@@ -3,6 +3,7 @@
 //! list, development S3 buckets.
 
 mod load;
+mod mirror;
 mod stores;
 mod watch;
 mod workers;
@@ -127,6 +128,9 @@ enum Command {
    /// Collect one index's garbage, sweeping the serving tier too
    Gc { index: String },
 
+   /// Copy the newest epoch of an index to another bucket, such as one in another region
+   Mirror(mirror::MirrorArgs),
+
    /// Restore an epoch in the retention set as the next epoch
    Rollback { index: String, epoch: u64 },
 
@@ -217,6 +221,11 @@ fn make_engine(stores: &Stores, args: &BuildArgs, host: Option<Arc<dyn BuilderHo
 }
 
 async fn run(cli: Cli) -> Result<(), String> {
+   // A mirror has two stores of its own, so it opens neither tier.
+   if let Command::Mirror(args) = cli.command {
+      return mirror::mirror(args, &cli.storage.allowed_buckets, print_json).await;
+   }
+
    let config = StoreConfig {
       data: cli.storage.data.clone(),
       durable_bucket: cli.storage.durable_bucket.clone(),
@@ -275,6 +284,7 @@ async fn run(cli: Cli) -> Result<(), String> {
          print_json(&engine.gc_with(&index, options).await.map_err(|err| err.to_string())?);
          Ok(())
       }
+      Command::Mirror(_) => Err("a mirror opens its own stores".to_string()),
       Command::Rollback { index, epoch } => {
          print_json(&engine.rollback(&index, epoch).await.map_err(|err| err.to_string())?);
          Ok(())

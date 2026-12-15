@@ -1,12 +1,14 @@
-//! One `bootstrap` binary for the four function hosts, selected by `QUARRY_HOST`:
+//! One `bootstrap` binary for the five function hosts, selected by `QUARRY_HOST`:
 //!
 //! * `query` (the default) answers searches and gets by ID ([`query`]);
 //! * `build` is the build coordinator, which builds the indexes its event names and fans
 //!   a parallel rebuild's stored tasks out to the task function ([`build`]);
 //! * `task` runs one stored rebuild task ([`task`]);
-//! * `gc` runs garbage collection for one index or for every index ([`gc`]).
+//! * `gc` runs garbage collection for one index or for every index ([`gc`]);
+//! * `mirror` copies new epochs to a bucket in another region ([`mirror`]), and reads
+//!   none of the variables below but `THREADS` (docs/mirror.md#the-lambda-host).
 //!
-//! Every host reads `DURABLE_BUCKET`, `SERVING_BUCKET`, `ONE_BUCKET` (which makes the durable
+//! Every other host reads `DURABLE_BUCKET`, `SERVING_BUCKET`, `ONE_BUCKET` (which makes the durable
 //! bucket the serving tier too), `THREADS`, `MAX_SOCKETS`, and
 //! `CACHE_MB`; the build and task hosts also read `MAX_SEGMENT_UNITS`; the query host also reads `REPLICA_MB`, `REPLICA_STREAMS`,
 //! `READ_ONLY_SERVING` (which makes the serving tier's sessions read-only),
@@ -17,8 +19,10 @@
 
 mod build;
 mod gc;
+mod mirror;
 mod query;
 mod task;
+mod walk;
 
 use std::sync::{Arc, OnceLock};
 use std::time::Instant;
@@ -107,6 +111,7 @@ enum HostKind {
    Build,
    Task,
    Gc,
+   Mirror,
 }
 
 fn read_host_kind() -> Result<HostKind, Error> {
@@ -115,7 +120,8 @@ fn read_host_kind() -> Result<HostKind, Error> {
       Ok("build") => Ok(HostKind::Build),
       Ok("task") => Ok(HostKind::Task),
       Ok("gc") => Ok(HostKind::Gc),
-      Ok(other) => Err(format!("QUARRY_HOST must be query, build, task, or gc, not {other}").into()),
+      Ok("mirror") => Ok(HostKind::Mirror),
+      Ok(other) => Err(format!("QUARRY_HOST must be query, build, task, gc, or mirror, not {other}").into()),
    }
 }
 
@@ -144,9 +150,10 @@ fn read_settings() -> Result<Settings, Error> {
    })
 }
 
-async fn serve(kind: HostKind, settings: Settings) -> Result<(), Error> {
+async fn serve(kind: HostKind) -> Result<(), Error> {
    match kind {
       HostKind::Query => {
+         let settings = read_settings()?;
          let warm_after = settings.warm_after;
          let host = Arc::new(query::QueryHost::new(settings));
          let busy = host.clone();
@@ -168,7 +175,7 @@ async fn serve(kind: HostKind, settings: Settings) -> Result<(), Error> {
          .await
       }
       HostKind::Build => {
-         let host = Arc::new(build::BuildHost::new(settings).await);
+         let host = Arc::new(build::BuildHost::new(read_settings()?).await);
 
          lambda_runtime::run(service_fn(move |event: LambdaEvent<Value>| {
             let host = host.clone();
@@ -178,7 +185,7 @@ async fn serve(kind: HostKind, settings: Settings) -> Result<(), Error> {
          .await
       }
       HostKind::Task => {
-         let host = Arc::new(task::TaskHost::new(settings).await);
+         let host = Arc::new(task::TaskHost::new(read_settings()?).await);
 
          lambda_runtime::run(service_fn(move |event: LambdaEvent<Value>| {
             let host = host.clone();
@@ -188,7 +195,17 @@ async fn serve(kind: HostKind, settings: Settings) -> Result<(), Error> {
          .await
       }
       HostKind::Gc => {
-         let host = Arc::new(gc::GcHost::new(settings).await);
+         let host = Arc::new(gc::GcHost::new(read_settings()?).await);
+
+         lambda_runtime::run(service_fn(move |event: LambdaEvent<Value>| {
+            let host = host.clone();
+
+            async move { host.handle(event).await }
+         }))
+         .await
+      }
+      HostKind::Mirror => {
+         let host = Arc::new(mirror::MirrorHost::from_env().await?);
 
          lambda_runtime::run(service_fn(move |event: LambdaEvent<Value>| {
             let host = host.clone();
@@ -204,7 +221,6 @@ fn main() -> Result<(), Error> {
    loaded_at();
 
    let kind = read_host_kind()?;
-   let settings = read_settings()?;
    let threads: usize = env_or("THREADS", 1);
 
    rustls::crypto::ring::default_provider().install_default().map_err(|_| "a TLS provider is already installed")?;
@@ -217,5 +233,5 @@ fn main() -> Result<(), Error> {
       tokio::runtime::Builder::new_multi_thread().worker_threads(threads).enable_all().build()?
    };
 
-   runtime.block_on(serve(kind, settings))
+   runtime.block_on(serve(kind))
 }

@@ -13,7 +13,6 @@
 //! index); or anything else, such as a scheduled sweep, which wakes every index with a
 //! change folder.
 
-use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
@@ -33,12 +32,12 @@ use quarry::storage::s3_client::make_s3_client;
 use serde::Deserialize;
 use serde_json::{json, Value};
 
+use crate::walk::{list_notified_indexes, YIELD_ERROR};
 use crate::{diagnostic, failure, Settings};
 
 /// A segment write stage takes up to about 11 minutes; a commit, a few.
 const STAGE_RESERVE: Duration = Duration::from_secs(12 * 60);
 const COMMIT_RESERVE: Duration = Duration::from_secs(8 * 60);
-const YIELD_ERROR: &str = "QuarryYield";
 const CHANGES_PREFIX: &str = "changes/";
 
 /// An operator's rollback, `{rollback: {index, epoch}}`, which runs as a build call.
@@ -135,43 +134,6 @@ impl BuilderHost for Invocation {
    }
 }
 
-/// The indexes an S3 event notification's commit-record keys name, or `None` when the
-/// event is not one.
-fn list_notified_indexes(payload: &Value) -> Option<BTreeSet<String>> {
-   let records = payload.get("Records")?.as_array()?;
-   let keys = records.iter().filter_map(|record| record.pointer("/s3/object/key")?.as_str());
-
-   Some(keys.filter_map(|key| get_commit_index(&decode_event_key(key))).collect())
-}
-
-/// S3 event notifications URL-encode object keys, with `+` for spaces.
-fn decode_event_key(key: &str) -> String {
-   let bytes = key.as_bytes();
-   let mut decoded = Vec::with_capacity(bytes.len());
-   let mut at = 0;
-
-   while at < bytes.len() {
-      let escaped = bytes.get(at + 1..at + 3).and_then(|hex| u8::from_str_radix(std::str::from_utf8(hex).ok()?, 16).ok());
-
-      match (bytes[at], escaped) {
-         (b'%', Some(byte)) => {
-            decoded.push(byte);
-            at += 3;
-         }
-         (b'+', _) => {
-            decoded.push(b' ');
-            at += 1;
-         }
-         (byte, _) => {
-            decoded.push(byte);
-            at += 1;
-         }
-      }
-   }
-
-   String::from_utf8_lossy(&decoded).into_owned()
-}
-
 /// The index a commit record's key belongs to: the second path segment, when the third
 /// is `commits`.
 fn get_commit_index(key: &str) -> Option<String> {
@@ -203,7 +165,7 @@ impl BuildHost {
          return Ok(vec![index.to_string()]);
       }
 
-      if let Some(indexes) = list_notified_indexes(payload) {
+      if let Some(indexes) = list_notified_indexes(payload, get_commit_index) {
          return Ok(indexes.into_iter().collect());
       }
 
@@ -281,14 +243,9 @@ mod tests {
          { "s3": { "object": { "key": "changes/notes/parts/2Ia7Lk/00001.jsonl" } } },
          { "s3": { "object": { "key": "indexes/notes/log/000000000001.json" } } },
       ] });
-      let indexes: Vec<String> = list_notified_indexes(&event).unwrap().into_iter().collect();
+      let indexes: Vec<String> = list_notified_indexes(&event, get_commit_index).unwrap().into_iter().collect();
 
       assert_eq!(indexes, ["articles", "my index"]);
-      assert!(list_notified_indexes(&json!({ "index": "articles" })).is_none());
-   }
-
-   #[test]
-   fn decodes_event_keys() {
-      assert_eq!(decode_event_key("a%2Fb+c%"), "a/b c%");
+      assert!(list_notified_indexes(&json!({ "index": "articles" }), get_commit_index).is_none());
    }
 }
