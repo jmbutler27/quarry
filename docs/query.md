@@ -254,7 +254,11 @@ cost. A host whose instances have local disk can wrap the serving tier in a loca
      in flight. Thus the copy leaves the network to the queries that run at the same time.
    * **It answers from a copy only when the copy is whole.** Until then, every read goes
      to the store, so no query reads a partial copy. After that, every ranged read of the
-     object comes from the local file.
+     object comes from the local file. The first such read opens the file, and later reads
+     use it again. At most 256 copies stay open, the most recently read, so thousands of
+     copies stay within a host's limit on open files. The replica does not map the files
+     into memory: when memory is short, the page faults of a map read ahead and push out
+     the pages that other reads need.
    * **It stays within a byte limit.** When a new copy does not fit, the replica removes
      copies to make room. It never copies an object that is larger than the limit.
    * **It changes nothing that a query returns.** Objects are immutable, so a copy holds

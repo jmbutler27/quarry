@@ -35,6 +35,11 @@ fn to_error(err: std::io::Error) -> QuarryError {
 /// How long a failed copy waits before a read may queue it again.
 const RETRY_AFTER: Duration = Duration::from_secs(30);
 
+/// The most copies kept open between reads when the options leave it out. A host's process
+/// may hold few open files (1,024 on Lambda) and a replica of many indexes holds thousands
+/// of copies, but a few hundred copies take nearly all of an index's reads.
+pub const DEFAULT_MAX_OPEN_COPIES: usize = 256;
+
 /// The subfolder of `ReplicaOptions::directory` that holds the copies.
 const SUBFOLDER: &str = "quarry-replica";
 
@@ -56,6 +61,8 @@ pub struct ReplicaOptions {
    pub heat: Option<Arc<IndexHeat>>,
    /// With `heat`, the decayed query count an index needs before its objects are copied.
    pub min_queries: f64,
+   /// The most copies kept open between reads.
+   pub max_open_copies: usize,
 }
 
 /// The vector objects of a segment, the signatures and row maps that every probe scans
@@ -77,6 +84,7 @@ impl ReplicaOptions {
          suffixes: VECTOR_SUFFIXES.iter().map(|suffix| suffix.to_string()).collect(),
          heat: None,
          min_queries: DEFAULT_MIN_QUERIES,
+         max_open_copies: DEFAULT_MAX_OPEN_COPIES,
       }
    }
 }
@@ -84,9 +92,10 @@ impl ReplicaOptions {
 enum Entry {
    Queued,
    Copying,
-   // A copy holds no open file: a host's process may hold few (1,024 on Lambda), and a
-   // replica of many indexes holds thousands of copies.
-   Ready { size: u64, last_read: u64 },
+   // A read opens the copy's file and keeps it open for later reads, up to
+   // `max_open_copies`. Reads use `pread`, not a map of the file: when memory is short, a
+   // map's page faults read ahead and push out pages that other reads need.
+   Ready { size: u64, last_read: u64, file: Option<Arc<File>> },
    Failed { at: Instant },
 }
 
@@ -101,7 +110,47 @@ struct State {
    queues: Vec<VecDeque<String>>,
    bytes: u64,
    reads: u64,
+   /// The keys whose copies are open, so that closing some does not look at every copy.
+   open: HashSet<String>,
    is_copying: bool,
+}
+
+impl State {
+   /// Remove a ready copy's entry, its bytes, and its open file; its size, or `None` when
+   /// the key has no ready copy.
+   fn remove_ready(&mut self, key: &str) -> Option<u64> {
+      let Some(Entry::Ready { size, .. }) = self.entries.get(key) else {
+         return None;
+      };
+      let size = *size;
+
+      self.entries.remove(key);
+      self.open.remove(key);
+      self.bytes -= size;
+      Some(size)
+   }
+
+   /// Close the tenth of the open copies that were read least recently, so that a worker
+   /// whose reads need more copies than it may keep open does not sort them on each read.
+   /// A read that holds a closed copy's file finishes.
+   fn close_least_recent(&mut self) {
+      let entries = &self.entries;
+      let get_last_read = |key: &String| match entries.get(key) {
+         Some(Entry::Ready { last_read, .. }) => *last_read,
+         _ => 0,
+      };
+      let mut oldest_first: Vec<(u64, String)> = self.open.iter().map(|key| (get_last_read(key), key.clone())).collect();
+
+      oldest_first.sort_unstable();
+
+      for (_, key) in oldest_first.into_iter().take(self.open.len().div_ceil(10)) {
+         self.open.remove(&key);
+
+         if let Some(Entry::Ready { file, .. }) = self.entries.get_mut(&key) {
+            *file = None;
+         }
+      }
+   }
 }
 
 struct Shared {
@@ -171,11 +220,8 @@ impl ReplicaStore {
 
             // A copy that runs now ends as an ordinary copy, which later copies displace.
             match state.entries.get(&key) {
-               Some(Entry::Ready { size, .. }) => {
-                  let size = *size;
-
-                  state.bytes -= size;
-                  state.entries.remove(&key);
+               Some(Entry::Ready { .. }) => {
+                  state.remove_ready(&key);
                   let _ = std::fs::remove_file(self.shared.get_path(&key, ""));
                }
                Some(Entry::Queued) => {
@@ -216,8 +262,9 @@ impl Shared {
       self.options.directory.join(format!("{}{suffix}", hex::encode(Sha256::digest(key.as_bytes()))))
    }
 
-   /// The local copy of a key, if it is whole, marked as just read.
-   fn get_ready(&self, key: &str) -> Option<u64> {
+   /// The local copy of a key, if it is whole, marked as just read: its size, and its file
+   /// when it is open.
+   fn get_ready(&self, key: &str) -> Option<(u64, Option<Arc<File>>)> {
       let mut state = self.lock();
 
       state.reads += 1;
@@ -225,12 +272,39 @@ impl Shared {
       let reads = state.reads;
 
       match state.entries.get_mut(key) {
-         Some(Entry::Ready { size, last_read }) => {
+         Some(Entry::Ready { size, last_read, file }) => {
             *last_read = reads;
-            Some(*size)
+            Some((*size, file.clone()))
          }
          _ => None,
       }
+   }
+
+   /// Open a ready copy and keep it open for later reads, closing the least recently read
+   /// copies when too many are open; `None` when the copy is gone: a copy can be removed
+   /// between the check that it is ready and the read, and the store still has the object.
+   fn open_ready(&self, key: &str) -> Result<Option<Arc<File>>> {
+      let file = match File::open(self.get_path(key, "")) {
+         Ok(file) => Arc::new(file),
+         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+         Err(err) => return Err(to_error(err)),
+      };
+      let mut state = self.lock();
+
+      if !matches!(state.entries.get(key), Some(Entry::Ready { file: None, .. })) {
+         return Ok(Some(file));
+      }
+
+      if state.open.len() >= self.options.max_open_copies {
+         state.close_least_recent();
+      }
+
+      if let Some(Entry::Ready { file: kept, .. }) = state.entries.get_mut(key) {
+         *kept = Some(file.clone());
+         state.open.insert(key.to_string());
+      }
+
+      Ok(Some(file))
    }
 
    /// The query count of the key's index, or `None` without counts.
@@ -288,7 +362,7 @@ impl Shared {
    async fn copy_queued(self: Arc<Self>) {
       while let Some(key) = self.take_next() {
          let entry = match self.copy(&key).await {
-            Ok(Some(size)) => Entry::Ready { size, last_read: self.lock().reads },
+            Ok(Some(size)) => Entry::Ready { size, last_read: self.lock().reads, file: None },
             Ok(None) | Err(_) => Entry::Failed { at: Instant::now() },
          };
 
@@ -327,8 +401,7 @@ impl Shared {
             return false;
          }
 
-         if let Some(Entry::Ready { size: removed, .. }) = state.entries.remove(&key) {
-            state.bytes -= removed;
+         if state.remove_ready(&key).is_some() {
             let _ = std::fs::remove_file(self.get_path(&key, ""));
          }
       }
@@ -409,28 +482,27 @@ fn is_wanted(state: &State, key: &str) -> bool {
    }
 }
 
-/// Reads a copy. `None` when the file is not there: a copy can be removed between the
-/// check that it is ready and the read, and the store still has the object.
-fn read_local(path: &std::path::Path, size: u64, range: Option<ByteRange>) -> Result<Option<Bytes>> {
+/// Reads a range of an open copy. The file of a removed copy stays readable while open.
+fn read_copy(file: &File, size: u64, range: Option<ByteRange>) -> Result<Bytes> {
    let (offset, length) = match range {
       Some(range) => (range.offset.min(size), range.length.min(size.saturating_sub(range.offset))),
       None => (0, size),
    };
-
    let mut buffer = vec![0u8; length as usize];
 
-   match File::open(path).and_then(|file| file.read_exact_at(&mut buffer, offset)) {
-      Ok(()) => Ok(Some(Bytes::from(buffer))),
-      Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
-      Err(err) => Err(to_error(err)),
-   }
+   file.read_exact_at(&mut buffer, offset).map_err(to_error)?;
+   Ok(Bytes::from(buffer))
 }
 
 #[async_trait]
 impl BlobStore for ReplicaStore {
    async fn get(&self, key: &str, range: Option<ByteRange>) -> Result<Bytes> {
       let local = match self.shared.get_ready(key) {
-         Some(size) => read_local(&self.shared.get_path(key, ""), size, range)?,
+         Some((size, Some(file))) => Some(read_copy(&file, size, range)?),
+         Some((size, None)) => match self.shared.open_ready(key)? {
+            Some(file) => Some(read_copy(&file, size, range)?),
+            None => None,
+         },
          None => None,
       };
 
@@ -481,6 +553,7 @@ mod tests {
          suffixes: vec!["binary.bin".to_string(), "i8.bin".to_string()],
          heat: None,
          min_queries: 0.0,
+         max_open_copies: DEFAULT_MAX_OPEN_COPIES,
       }
    }
 
@@ -530,6 +603,38 @@ mod tests {
       std::fs::remove_dir_all(root.join("store")).unwrap();
       assert_eq!(store.get("s/vec/f/i8.bin", range).await.unwrap(), body.slice(10..30));
       assert_eq!(store.get("s/vec/f/i8.bin", None).await.unwrap(), body);
+      std::fs::remove_dir_all(&root).unwrap();
+   }
+
+   #[tokio::test]
+   async fn keeps_only_the_most_recently_read_copies_open() {
+      let root = make_root();
+      let inner = Arc::new(FsBlobStore::with_sync(root.join("store"), false));
+      let keys: Vec<String> = (0..25).map(|i| format!("s{i}/binary.bin")).collect();
+      let get_body = |i: usize| Bytes::from(format!("copy {i}"));
+
+      for (i, key) in keys.iter().enumerate() {
+         inner.put_if_absent(key, get_body(i), &crate::formats::crc64nvme::crc64nvme_base64(&get_body(i))).await.unwrap();
+      }
+
+      let options = ReplicaOptions { max_open_copies: 20, ..make_options(root.join("replica"), 1_000_000) };
+      let store = ReplicaStore::new(inner, options).unwrap();
+
+      store.seed(keys.iter().map(|key| (key.clone(), None)));
+      wait_until_idle(&store).await;
+
+      for (i, key) in keys.iter().enumerate() {
+         assert_eq!(store.get(key, None).await.unwrap(), get_body(i));
+      }
+
+      let state = store.shared.lock();
+      let is_open = |key: &String| matches!(state.entries.get(key), Some(Entry::Ready { file: Some(_), .. }));
+
+      // Past 20 open copies, two close at a time: at the 21st, 23rd, and 25th.
+      assert_eq!(state.open.len(), 19);
+      assert!(keys[..6].iter().all(|key| !is_open(key)), "the least recently read copies are closed");
+      assert!(keys[6..].iter().all(is_open), "the most recently read copies are open");
+      drop(state);
       std::fs::remove_dir_all(&root).unwrap();
    }
 
