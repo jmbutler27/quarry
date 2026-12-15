@@ -282,8 +282,11 @@ test('copies the objects of an index to a local replica, at open and on request'
       await assert.rejects(open({ dataDirectory, replicaDirectory }), hasCode('InvalidArg'));
       await assert.rejects(warmed.warm([ INDEX ], { objects: 'most' }), hasCode('InvalidArg'));
 
-      // An index that is warm no more keeps no copy, and its searches still answer.
-      for (let tries = 0; tries < 100 && (await warmed.stats()).replica.pendingObjects > 0; tries += 1) {
+      // An index that is warm no more keeps no copy, and its searches still answer. A copy
+      // that runs during the release would end as an ordinary copy, and a search starts some
+      // in the background, so wait until none has come for a while.
+      for (let tries = 0, quiet = 0; tries < 200 && quiet < 10; tries += 1) {
+         quiet = (await warmed.stats()).replica.pendingObjects > 0 ? 0 : quiet + 1;
          await delay(50);
       }
 

@@ -173,7 +173,7 @@ impl Quarry {
 
       tokio::spawn(async move {
          if let Some(opened) = opened.get() {
-            opened.warm(&[index], objects).await;
+            opened.warm_again(&index, objects).await;
          }
       });
    }

@@ -1,10 +1,11 @@
 //! Opens what one `Quarry` shares for its lifetime: the two storage tiers, as the other
 //! hosts open them (docs/run-modes.md), and the engine and producer over them.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
+use quarry::build::log::get_index_prefix;
 use quarry::cache::index_heat::IndexHeat;
 use quarry::cache::warm_objects::WarmObjects;
 use quarry::engine::{Engine, EngineOptions, GcOptions};
@@ -84,21 +85,15 @@ impl Opened {
 
       // An index that is warm no more may be gone, so it is not listed.
       if objects == WarmObjects::None {
-         indexes.iter().for_each(|index| {
-            self.lock_warmed().remove(index);
-         });
-         replica.reseed(indexes, []);
+         let mut warmed = self.lock_warmed();
+
+         // All copies, because one that was made while a call changed what to keep has no pin.
+         for index in indexes {
+            warmed.remove(index);
+            replica.retain_index(index, &HashSet::new());
+         }
          return 0;
       }
-
-      let _seeding = crate::after::Seeding::begin();
-      let (listed, failures) = self.engine.list_warm_objects(indexes, objects.list_roles()).await;
-
-      for failure in failures {
-         eprintln!("{failure}");
-      }
-
-      let count = listed.len();
 
       {
          let mut warmed = self.lock_warmed();
@@ -110,7 +105,39 @@ impl Opened {
          }
       }
 
-      replica.reseed(indexes, listed);
+      self.copy_warm(&replica, indexes, objects).await
+   }
+
+   /// Copy the objects of a warm index again, for a new epoch. Does nothing when the index was
+   /// released in the meantime.
+   pub async fn warm_again(&self, index: &str, objects: WarmObjects) {
+      if let Some(replica) = self.replica.clone().filter(|_| self.is_warm(index)) {
+         self.copy_warm(&replica, &[index.to_string()], objects).await;
+      }
+   }
+
+   fn is_warm(&self, index: &str) -> bool {
+      self.lock_warmed().contains_key(index)
+   }
+
+   async fn copy_warm(&self, replica: &ReplicaStore, indexes: &[String], objects: WarmObjects) -> usize {
+      let _seeding = crate::after::Seeding::begin();
+      let (listed, failures) = self.engine.list_warm_objects(indexes, objects.list_roles()).await;
+
+      for failure in failures {
+         eprintln!("{failure}");
+      }
+
+      let count = listed.len();
+
+      // An index can be released while its objects are listed, and must then stay so. The lock
+      // lasts until the copies are asked for, or a release could come between.
+      let warmed = self.lock_warmed();
+      let released: Vec<String> =
+         indexes.iter().filter(|index| !warmed.contains_key(*index)).map(|index| get_index_prefix(index)).collect();
+      let kept = listed.into_iter().filter(|(key, _)| !released.iter().any(|prefix| key.starts_with(prefix)));
+
+      replica.reseed(indexes, kept);
       count
    }
 
