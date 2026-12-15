@@ -1,0 +1,38 @@
+[package]
+name = "quarry-server"
+description = "An HTTP server that answers Quarry searches from whole indexes on local disk"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+publish = false
+
+[lib]
+name = "quarry_server"
+path = "src/lib.rs"
+
+[[bin]]
+name = "quarry-server"
+path = "src/main.rs"
+
+[dependencies]
+async-trait = "0.1"
+axum = { version = "0.8.9", default-features = false, features = [ "http1", "json", "tokio" ] }
+bytes = "1"
+futures = "0.3"
+libc = "0.2"
+quarry = { path = "../quarry", package = "silvermine-quarry" }
+rustls = { version = "0.23", default-features = false, features = [ "ring", "std", "tls12" ] }
+serde = { version = "1", features = [ "derive" ] }
+serde_json = { version = "1", features = [ "preserve_order", "float_roundtrip" ] }
+tokio = { version = "1", features = [ "macros", "net", "rt-multi-thread", "signal", "sync", "time" ] }
+
+[target.'cfg(not(target_env = "msvc"))'.dependencies]
+tikv-jemallocator = "0.8.0"
+
+[dev-dependencies]
+getrandom = "0.4.3"
+http-body-util = "0.1"
+tokio = { version = "1", features = [ "full", "test-util" ] }
+tower = { version = "0.5.3", features = [ "util" ] }

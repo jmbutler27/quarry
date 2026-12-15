@@ -158,6 +158,10 @@ are the same kind of program.
 | `gc` | `quarry gc <index>`, which also sweeps the serving tier | A Lambda function that a deployment runs on a schedule, the [gc host](#the-gc-host). Every run also sweeps the serving tier ([data objects](garbage-collection.md#step-3-data-objects)) |
 | `rollback` | `quarry rollback <index> <epoch>`, which runs the [rollback](builder.md#rollback) builder job to restore that epoch | A call of the build function that an operator invokes. The call must run within `maxDeltaSeconds` |
 
+The [search server](server.md) is a second remote host of `search`, `get`, and `suggest`.
+It is a long-lived process that answers HTTP requests, for steady traffic and for indexes
+in [one tier](#one-tier).
+
 A rollback can find that the claim of the next epoch is held, for example by a merge in
 progress. Such a rollback reports `claimHeld` and changes nothing. The operator runs the
 rollback again after the lease of that claim. For a merge, that lease is up to

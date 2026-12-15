@@ -261,10 +261,11 @@ cost. A host whose instances have local disk can wrap the serving tier in a loca
    * **It answers from a copy only when the copy is whole.** Until then, every read goes
      to the store, so no query reads a partial copy. After that, every ranged read of the
      object comes from the local file. The first such read opens the file, and later reads
-     use it again. At most 256 copies stay open, the most recently read, so thousands of
-     copies stay within a host's limit on open files. The replica does not map the files
-     into memory: when memory is short, the page faults of a map read ahead and push out
-     the pages that other reads need.
+     use it again. The copies that were read most recently stay open, up to a limit, so
+     thousands of copies stay within a host's limit on open files. The limit is an option
+     of the host: 256 by default, and `MAX_OPEN_COPIES` of the [search server](server.md).
+     The replica does not map the files into memory: when memory is short, the page faults
+     of a map read ahead and push out the pages that other reads need.
    * **It stays within a byte limit.** When a new copy does not fit, the replica removes
      copies to make room. It never copies an object that is larger than the limit.
    * **It changes nothing that a query returns.** Objects are immutable, so a copy holds
@@ -592,10 +593,11 @@ as `QuarryError` values:
    * `NotFound` for a missing index, entry, or block; and
    * `Other` for a failed listing.
 
-The HTTP status is the mapping for an HTTP host to use. **Planned, not built:** an HTTP
-host. The [Lambda query host](run-modes.md#the-query-host) reports each of these failures
-as a function failure with the error type `QuarryError`. For an `Other` error, the host
-writes the cause to its log and returns a fixed message, because a storage error can name
+The HTTP status is the mapping for an HTTP host to use. The
+[search server](server.md#errors) is one, and it answers 404 where the table says 410. The
+[Lambda query host](run-modes.md#the-query-host) reports each of these failures as a
+function failure with the error type `QuarryError`. For an `Other` error, the host writes
+the cause to its log and returns a fixed message, because a storage error can name
 buckets, keys, and request IDs. A host of your own must do the same before it sends an
 error to an end user.
 
