@@ -91,7 +91,8 @@ indexes/{indexId}/
    rebuilds/{commitKsuid}/                   stored task outputs of a replace or large transaction
    claims/{epoch}-{attempt}.json             builder claims
    quarantine/{ksuid}-{ksuid}.json           rejection reports: the commit ID, then a fresh KSUID
-   gc/{epoch}-{ksuid}.json                   garbage-collection markers for removed epochs
+   gc/{epoch}-{ksuid}.json                   garbage-collection markers for removed and mirrored epochs
+   sweeps/{ksuid}.json                       deletion notices, while a collection run deletes
    state/{ksuid}.json                        builder state objects: watermark and recent commit records
    tombstones/{ksuid}/{segmentId}.roar       tombstone bitmaps, one folder per writing builder attempt
    deletes/{ksuid}.bin                       recent delete versions (BSDV)
@@ -139,7 +140,7 @@ table tells where each object is specified:
 | Synonym sets | [Synonyms](synonyms.md) |
 | Commit log, manifests, claims, state objects | [Builder](builder.md) and [manifest format](formats/manifest.md) |
 | Segment metadata | [Format conventions](formats/README.md#segment-metadata) |
-| Garbage-collection markers | [Garbage collection](garbage-collection.md) |
+| Garbage-collection markers and deletion notices | [Garbage collection](garbage-collection.md) |
 | Dictionaries, postings, positions | [Lexical formats](formats/lexical.md) |
 | Fast-value columns and string tables | [Fast values](formats/fast-values.md) |
 | Vector matrices, row map, partition directory | [Vectors](formats/vectors.md) |
