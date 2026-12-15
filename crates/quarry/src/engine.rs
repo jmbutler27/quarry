@@ -440,6 +440,12 @@ impl Engine {
       self.make_builder().build(index_id).await
    }
 
+   /// As [`Engine::build`], but a build that stops with an error leaves the records of the
+   /// epochs that it committed before.
+   pub async fn build_into(&self, index_id: &str, records: &mut Vec<BuildRecord>) -> Result<()> {
+      self.make_builder().build_into(index_id, records).await
+   }
+
    /// Run one stored rebuild task, for a host that fans a `parallel` rebuild's tasks out
    /// to workers (docs/builder.md#rebuild-modes).
    pub async fn run_rebuild_task(&self, task: RebuildTask) -> Result<()> {
@@ -476,6 +482,11 @@ impl Engine {
       };
 
       collect(index_id, &collect_options).await
+   }
+
+   /// Whether a build of the index would find work now.
+   pub async fn has_build_work(&self, index_id: &str) -> Result<bool> {
+      self.make_builder().has_work(index_id).await
    }
 
    fn make_builder(&self) -> Builder {

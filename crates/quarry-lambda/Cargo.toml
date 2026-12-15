@@ -14,6 +14,7 @@ async-trait = "0.1"
 aws-config = { version = "1", default-features = false, features = [ "default-https-client", "rt-tokio", "behavior-version-latest" ] }
 aws-sdk-lambda = { version = "1", default-features = false, features = [ "default-https-client", "rt-tokio" ] }
 aws-sdk-s3 = { version = "1", default-features = false, features = [ "default-https-client", "rt-tokio" ] }
+aws-sdk-sqs = { version = "1", default-features = false, features = [ "default-https-client", "rt-tokio" ] }
 futures = "0.3"
 http-body-util = "0.1"
 lambda_runtime = "0.13"

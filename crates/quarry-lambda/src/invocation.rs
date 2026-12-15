@@ -23,6 +23,9 @@ const TASK_RESERVE: Duration = Duration::from_secs(12 * 60);
 /// What follows a stage, such as the commit, takes up to a few minutes.
 const COMMIT_RESERVE: Duration = Duration::from_secs(8 * 60);
 
+/// The time to keep for an epoch, besides half as much again as the longest so far.
+const EPOCH_RESERVE: Duration = Duration::from_secs(60);
+
 /// The time to stop in order while workers still run. They go on, and store their outputs.
 const STOP_RESERVE: Duration = Duration::from_secs(20);
 
@@ -81,10 +84,19 @@ pub struct Invocation {
    max_tasks: usize,
    deadline: Instant,
    started: AtomicUsize,
+   can_wait: bool,
 
    /// The longest task of each stage that has ended here.
    longest: Mutex<HashMap<RebuildStage, Duration>>,
    yielded: AtomicBool,
+   epochs: Mutex<Epochs>,
+}
+
+/// The epochs that were committed here: when the last one was, and the longest wait for one.
+struct Epochs {
+   count: usize,
+   last_at: Instant,
+   longest: Duration,
 }
 
 impl Invocation {
@@ -94,9 +106,25 @@ impl Invocation {
          max_tasks: max_tasks.max(1),
          deadline,
          started: AtomicUsize::new(0),
+         can_wait: true,
          longest: Mutex::default(),
          yielded: AtomicBool::new(false),
+         epochs: Mutex::new(Epochs { count: 0, last_at: Instant::now(), longest: Duration::ZERO }),
       }
+   }
+
+   /// For a build that comes from a queue, which can come back to what another builder does.
+   pub fn without_waits(self) -> Invocation {
+      Invocation { can_wait: false, ..self }
+   }
+
+   /// Whether a task ended, or an epoch was committed, here.
+   pub fn has_progress(&self) -> bool {
+      !self.longest.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).is_empty() || self.lock_epochs().count > 0
+   }
+
+   fn lock_epochs(&self) -> std::sync::MutexGuard<'_, Epochs> {
+      self.epochs.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
    }
 
    pub fn has_yielded(&self) -> bool {
@@ -171,6 +199,10 @@ impl BuilderHost for Invocation {
       false
    }
 
+   fn can_wait(&self) -> bool {
+      self.can_wait
+   }
+
    fn count_task_workers(&self) -> usize {
       self.max_tasks
    }
@@ -209,6 +241,23 @@ impl BuilderHost for Invocation {
          Ok(Some(Invoked::Throttled) | None) => TaskRun::Unknown(self.yield_now(format!("no worker was free for the {stage} stage"))),
          Err(_) => TaskRun::Unknown(self.yield_now(format!("leaving a task of the {stage} stage that still runs"))),
       }
+   }
+
+   /// A large fill is many epochs in a row. Without this, the function would end in the middle
+   /// of one, and its claim would hold up the index until the lease ends.
+   fn check_epoch_time(&self) -> Result<()> {
+      let mut epochs = self.lock_epochs();
+      let now = Instant::now();
+
+      epochs.count += 1;
+      epochs.longest = epochs.longest.max(now - epochs.last_at);
+      epochs.last_at = now;
+
+      if self.get_remaining() < epochs.longest.mul_f64(1.5) + EPOCH_RESERVE {
+         return Err(self.yield_now("leaving the next epoch to the next invocation".to_string()));
+      }
+
+      Ok(())
    }
 
    fn finish_stage(&self, stage: RebuildStage) -> Result<()> {
@@ -309,6 +358,21 @@ mod tests {
       tokio::time::sleep(Duration::from_secs(1)).await;
       assert!(invocation.check_task_time(RebuildStage::Write).is_err());
       assert!(invocation.has_yielded());
+   }
+
+   #[tokio::test(start_paused = true)]
+   async fn starts_no_epoch_that_the_time_left_cannot_cover() {
+      let (_, invocation) = make(Vec::new(), 0, 15 * MINUTE);
+
+      assert!(!invocation.has_progress());
+
+      // Each epoch takes 2 minutes, so the next needs 3, and a minute more: after 10 minutes
+      // there are 5 left, and after 12 only 3.
+      for epoch in 1..=6 {
+         tokio::time::sleep(2 * MINUTE).await;
+         assert_eq!(invocation.check_epoch_time().is_ok(), epoch <= 5, "epoch {epoch}");
+      }
+      assert!(invocation.has_yielded() && invocation.has_progress());
    }
 
    #[tokio::test(start_paused = true)]

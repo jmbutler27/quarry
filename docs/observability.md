@@ -98,6 +98,7 @@ entry per round.
 | `phasesMs` | Wall time by phase. A rebuild or merge records its streaming passes: `winners` (a rebuild's pass that finds each document's winning operation), `statistics`, `pairs` (only when the schema has pair variants), and `write` ([bounded memory](builder.md#bounded-memory)); a rebuild run as stored tasks records `scan`, `statistics`, `pairs`, and `write` for the tasks this invocation ran. Every epoch the builder tries to commit records `commit`: writing objects, mirroring them, and creating the log entry. A rebuild or merge also records `sharedDictionary`, the part of `commit` that writes the [shared dictionary](formats/lexical.md#shared-dictionary-bssd) |
 | `droppedSurvivors` | The IDs of the documents a schema-changing [replace](producers.md#replace) dropped because they do not validate against its schema; omitted when there are none |
 | `reason` | Why the build stopped, for outcomes other than `committed`; omitted otherwise |
+| `retryAfterMs` | For `claimHeld`, how long the lease of the other builder's claim still lasts; omitted otherwise |
 
 A build record also reports a stuck merge. Merges are suspended when merge claims fail
 again and again ([builder](builder.md#failed-claims)). During that suspension, deltas

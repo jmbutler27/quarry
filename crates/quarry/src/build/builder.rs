@@ -281,6 +281,10 @@ pub struct BuildRecord {
    /// Why the build stopped, for outcomes other than `committed`.
    #[serde(skip_serializing_if = "Option::is_none")]
    pub reason: Option<String>,
+
+   /// For `claimHeld`, how long the lease of the other builder's claim still lasts.
+   #[serde(skip_serializing_if = "Option::is_none")]
+   pub retry_after_ms: Option<i64>,
 }
 
 impl BuildRecord {
@@ -300,6 +304,7 @@ impl BuildRecord {
          phases_ms: IndexMap::new(),
          dropped_survivors: Vec::new(),
          reason: None,
+         retry_after_ms: None,
       }
    }
 
@@ -342,6 +347,12 @@ pub trait BuilderHost: Send + Sync {
       None
    }
 
+   /// Whether a build can wait here for another builder's delta to end, which can take
+   /// `maxDeltaSeconds` and 5 minutes. Otherwise it stops with `claimHeld`.
+   fn can_wait(&self) -> bool {
+      true
+   }
+
    /// How many rebuild tasks the host's workers can run at once, or 0 when it has none, so
    /// the builder runs the tasks itself.
    fn count_task_workers(&self) -> usize {
@@ -357,6 +368,12 @@ pub trait BuilderHost: Send + Sync {
    /// The builder then starts no more, waits for those that run, and stops with this error.
    fn check_task_time(&self, stage: RebuildStage) -> Result<()> {
       let _ = stage;
+      Ok(())
+   }
+
+   /// Called after each epoch that a build commits. An error stops the build here, when the
+   /// time that the host has left is too short for one more.
+   fn check_epoch_time(&self) -> Result<()> {
       Ok(())
    }
 
@@ -797,9 +814,16 @@ impl Builder {
    /// Run the builder loop for one index until nothing is due; one record per epoch
    /// committed or attempted.
    pub async fn build(&self, index_id: &str) -> Result<Vec<BuildRecord>> {
-      assert_valid_index_id(index_id)?;
-
       let mut records = Vec::new();
+
+      self.build_into(index_id, &mut records).await?;
+      Ok(records)
+   }
+
+   /// As [`Builder::build`], but a build that stops with an error leaves the records of the
+   /// epochs that it committed before.
+   pub async fn build_into(&self, index_id: &str, records: &mut Vec<BuildRecord>) -> Result<()> {
+      assert_valid_index_id(index_id)?;
 
       loop {
          let started = self.clock.now();
@@ -814,8 +838,10 @@ impl Builder {
          records.push(*record);
 
          if !is_committed {
-            return Ok(records);
+            return Ok(());
          }
+
+         self.host.check_epoch_time()?;
       }
    }
 
@@ -935,6 +961,24 @@ impl Builder {
       }
 
       Ok(())
+   }
+
+   fn is_waiting_for_delta(&self, work: &Work, held: &ListedClaim) -> bool {
+      work.is_merge_class() && self.host.can_merge() && self.host.can_wait() && held.body.kind == ClaimKind::Delta
+   }
+
+   /// Whether a build of the index would find work now: transactions that are pending, or a
+   /// merge that is due. It claims and writes nothing.
+   pub async fn has_work(&self, index_id: &str) -> Result<bool> {
+      assert_valid_index_id(index_id)?;
+
+      let snapshot = read_newest_epoch(self.durable.as_ref(), index_id).await?;
+
+      if snapshot.as_ref().is_some_and(|snapshot| get_merge_report(snapshot).triggered) {
+         return Ok(true);
+      }
+
+      Ok(!list_pending(self.durable.as_ref(), index_id, snapshot.as_ref()).await?.is_empty())
    }
 
    /// Wait for another builder's delta at this epoch: poll the log and the claims until
@@ -1086,11 +1130,17 @@ impl Builder {
       let claim_context = self.get_claim_context(&settings);
       let held = match claim_listed(&claim_context, index_id, epoch, &claims, work.get_claim_target()).await? {
          ClaimOutcome::Claimed(held) => held,
-         ClaimOutcome::Held(other) if work.is_merge_class() && self.host.can_merge() && other.body.kind == ClaimKind::Delta => {
+         ClaimOutcome::Held(other) if self.is_waiting_for_delta(&work, &other) => {
             self.wait_for_delta(index_id, epoch, &other, &settings).await?;
             return Ok(Step::Again);
          }
-         ClaimOutcome::Held(_) => return Ok(Step::Record(record(BuildOutcome::ClaimHeld))),
+         ClaimOutcome::Held(other) => {
+            let mut held = record(BuildOutcome::ClaimHeld);
+            let until = other.last_modified + other.body.get_lease_millis(&settings);
+
+            held.retry_after_ms = Some((until - self.clock.now()).max(0));
+            return Ok(Step::Record(held));
+         }
          ClaimOutcome::Lost => {
             let mut lost = record(BuildOutcome::ClaimHeld);
 

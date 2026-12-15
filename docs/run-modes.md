@@ -314,6 +314,7 @@ A number that does not parse is the same as an unset variable.
 | `WARM_AFTER_MS` | Query | 5000 | How long after each response background copies may run; 0 turns this off |
 | `TASK_FUNCTION` | Build | None | The function that runs stored tasks. A build that reaches a stage of stored tasks fails without it |
 | `MAX_TASKS_IN_FLIGHT` | Build | 100 | The most tasks that one invocation runs at once |
+| `BUILD_QUEUE_URL` | Build | None | The SQS queue that gives the host its events, to which it sends what is left to build ([builds from a queue](#builds-from-a-queue)) |
 
 Function failures carry an error type. Every host reports `QuarryError`, and the build,
 gc, and mirror hosts also report `QuarryYield` ([build host](#the-build-host),
@@ -407,7 +408,68 @@ has, and then fails the invocation with the error type `QuarryYield` instead of
 `QuarryError`. This is not a failure. Whatever runs the function, such as a workflow,
 should run it again with a full invocation. The stored task outputs stay, and the builder
 claims the epoch only after every task is done. Nothing in `quarry-lambda` starts that
-next run.
+next run, unless the builds come [from a queue](#builds-from-a-queue).
+
+### Builds from a queue
+
+With `BUILD_QUEUE_URL`, the host gets its work from an SQS queue, and no workflow is
+needed. What a build leaves for later, the host sends to the queue itself, and then the
+invocation succeeds.
+
+| What came of the build | What the host sends |
+| --- | --- |
+| All is built, or nothing was pending | Nothing |
+| The time ran out (`QuarryYield` without a queue), also between two epochs of many | The index again, at once |
+| No worker was free in the time left | The index again, after 60 seconds |
+| Another builder holds the claim | The index again, when the lease of that claim ends, after 900 seconds at most. The other builder finds the new transactions too, so this is for the case that it dies |
+| Others run the tasks that are left | The index again, after 60 seconds |
+| A fault | Nothing. The invocation fails, and the queue gives the message again |
+
+A message has one of these bodies:
+
+   * `{ "index": "articles" }`. The host adds `round` to the messages that it sends. After
+     100 rounds that each got somewhere, the build of the index fails.
+   * An S3 event notification, as S3 sends it to the queue. The host builds the index when
+     the key is that of a commit record. It ignores every other key, such as the ones
+     under `parts/`, with no request to storage.
+   * Anything else, such as a scheduled event. The host then builds nothing. It looks at
+     every index, and sends a message for each one that has pending transactions or a due
+     merge. Thus a slow index holds up no other. The schedule can also invoke the host
+     itself.
+
+Two messages for one index are harmless: [claims](builder.md#claims) and the log decide,
+as they do without a queue. But messages can add up. Each commit during a long rebuild
+sends one more notification, and each of these comes back until the rebuild ends. They
+cost short invocations, and stop when the index has no more to build.
+
+**A build that waits for a worker** is no fault, so it fails no invocation, and it can
+wait as long as other builds have all the workers. Each round that ends early writes a
+line to the log, and `reason` tells when no worker was free:
+
+```json
+{ "yielded": "articles", "round": 0, "reason": "no worker was free for the write stage" }
+```
+
+`round` does not rise while a build only waits, and no line tells how long it has waited.
+To find a build that waits too long, look from time to time at `pending.oldest` of the
+[index status](producers.md#index-status). It is the commit ID of the oldest transaction
+that is not applied, and its time is in the ID. Set an alarm on its age, above the time of
+your longest build. Do not use the age of the oldest message in the queue: each round
+sends a new message, so that age starts again.
+
+Set up these parts:
+
+   * **A standard queue, not FIFO.** S3 sends no notifications to a FIFO queue, and a FIFO
+     queue has no delay for one message.
+   * **One message for each invocation** (batch size 1), so that an index has all of the
+     time. The maximum concurrency of the event source is the number of builds at once.
+   * **A visibility timeout** of 6 times the timeout of the function, as AWS advises. A
+     build that crashes waits that long. The next schedule finds it sooner.
+   * **A dead-letter queue** after 5 receives, with an alarm.
+   * **Recursion allowed on the build function.** The function sends messages to the queue
+     that invokes it. Lambda takes that for a runaway loop, and stops it after about 16
+     rounds, unless the recursion configuration of the function is `Allow`.
+   * **Permissions:** `sqs:SendMessage` on the queue, and what Lambda needs to read it.
 
 ### The task host
 
