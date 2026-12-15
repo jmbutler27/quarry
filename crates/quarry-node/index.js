@@ -7,6 +7,7 @@ const path = require('path');
 const BINARIES = {
    'darwin-arm64': 'quarry-node.darwin-arm64.node',
    'linux-x64': 'quarry-node.linux-x64-gnu.node',
+   'linux-arm64': 'quarry-node.linux-arm64-gnu.node',
 };
 
 const binary = BINARIES[`${process.platform}-${process.arch}`];

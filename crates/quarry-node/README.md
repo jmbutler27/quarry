@@ -1,12 +1,18 @@
 # quarry-node
 
 A Node.js binding for Quarry: the npm package `@silvermine/quarry`. It gives a JavaScript
-or TypeScript host the [producer API][producer-api] and the engine's
-[entry points][hosts]. The package also contains `lambda/bootstrap`, the
-[Lambda hosts][lambda-hosts] built for Linux x64, and `server/quarry-server`, the
-[search server][search-server] built for Linux arm64. Thus one package supplies a
-deployment's Node.js functions, its build and task functions, and the program of its
-search containers.
+or TypeScript host the [producer API][producer-api] and the engine's [entry
+points][hosts]. The package also contains the [Lambda hosts][lambda-hosts] and the [search
+server][search-server]. Thus one package supplies a deployment's Node.js functions, its
+build and task functions, and the program of its search containers.
+
+| Part | Linux x64 | Linux arm64 | macOS arm64 |
+| --- | --- | --- | --- |
+| The binding, which `index.js` chooses | `quarry-node.linux-x64-gnu.node` | `quarry-node.linux-arm64-gnu.node` | `quarry-node.darwin-arm64.node` |
+| The Lambda hosts | `lambda/bootstrap` | `lambda/arm64/bootstrap` | None |
+| The search server | None | `server/quarry-server` | None |
+
+The Linux files need glibc 2.28 or later.
 
 ```bash
 cd crates/quarry-node
@@ -15,14 +21,11 @@ npm test
 npm pack
 ```
 
-`npm run build` builds the binding for this machine. With `--linux`, it also builds the
-binding and `lambda/bootstrap` for Linux x64, and `server/quarry-server` for Linux arm64,
-with `cargo zigbuild`. Install `zig` and `cargo-zigbuild` first, and add the Rust targets
-`x86_64-unknown-linux-gnu` and `aarch64-unknown-linux-gnu`. The package contains one
-`.node` file for each platform, and `index.js` loads the file for the platform it runs on:
-macOS on arm64, or Linux on x64 with glibc 2.28 or later. Git ignores every file that the
-build makes, and `npm pack` stops when one of them is not there or is older than the
-source.
+`npm run build` builds the binding for this machine. With `--linux`, it also builds every
+Linux file in the table, with `cargo zigbuild`. Install `zig` and `cargo-zigbuild` first,
+and add the Rust targets `x86_64-unknown-linux-gnu` and `aarch64-unknown-linux-gnu`. Git
+ignores every file that the build makes, and `npm pack` stops when one of them is not
+there or is older than the source.
 
 ## Use
 

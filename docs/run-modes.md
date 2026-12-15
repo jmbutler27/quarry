@@ -278,7 +278,11 @@ The options are:
 
 ## Lambda hosts
 
-The `quarry-lambda` crate builds one `bootstrap` binary for five function hosts.
+The `quarry-lambda` crate builds one `bootstrap` binary for five function hosts. The npm
+package has it for x64 and for arm64 ([the files](../crates/quarry-node/README.md)). One
+architecture can search an index that the other built, and only the last digit of a score
+can differ between them.
+
 `QUARRY_HOST` selects the host. Any value other than these stops the function at startup:
 
 | `QUARRY_HOST` | Host | Does |
@@ -536,9 +540,9 @@ The `quarry-node` crate is a host for Node.js programs: the npm package
 `@silvermine/quarry`. One `Quarry` object holds one engine and one producer. It gives a
 JavaScript program the producer API and the `search`, `suggest`, `get`, `build`, and `gc`
 entry points in the program's own process. The package also contains the `bootstrap` of
-the Lambda hosts for Linux x64, and the [search server](server.md) for Linux arm64. The
-[binding's README](../crates/quarry-node/README.md) describes its options and how to build
-it. [Quarry on AWS Lambda](lambda.md) tells how a function uses it.
+the Lambda hosts, and the [search server](server.md). The [binding's
+README](../crates/quarry-node/README.md) describes its options and how to build it.
+[Quarry on AWS Lambda](lambda.md) tells how a function uses it.
 
 ## The safety allow list
 

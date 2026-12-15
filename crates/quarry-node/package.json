@@ -9,6 +9,7 @@
       "index.d.ts",
       "*.node",
       "lambda/bootstrap",
+      "lambda/arm64/bootstrap",
       "server/quarry-server"
    ],
    "scripts": {
