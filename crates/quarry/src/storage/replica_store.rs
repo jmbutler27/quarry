@@ -49,6 +49,7 @@ pub const DEFAULT_MAX_OPEN_COPIES: usize = 256;
 
 /// The parts that one full ranged read of a copy counts as.
 const UNITS_PER_STREAM: u32 = 8;
+const PRELOADS_IN_FLIGHT: usize = 16;
 const MAX_STREAMS: usize = 1024;
 
 /// How often a copy that needs room looks whether another has freed some.
@@ -485,6 +486,44 @@ impl ReplicaStore {
       self.shared.start_copier(state);
    }
 
+   /// Read the copies of these indexes, most wanted first, once, so that the page cache holds
+   /// them: at most `max_bytes` of them, small ones first within an index. Returns the bytes
+   /// read. The files just written are not always still in memory, because a kernel can give
+   /// up the pages that were written back last before older ones. For the same reason, the
+   /// pages of every other copy are given up first, or they could push out the ones read.
+   pub async fn preload(&self, indexes: &[String], max_bytes: u64) -> u64 {
+      let mut chosen: Vec<PathBuf> = Vec::new();
+      let mut bytes = 0;
+
+      for index in indexes {
+         for (path, size) in self.shared.list_copies(index) {
+            if bytes + size > max_bytes {
+               break;
+            }
+            bytes += size;
+            chosen.push(path);
+         }
+      }
+
+      let is_chosen: HashSet<&PathBuf> = chosen.iter().collect();
+      let others: Vec<String> = self.shared.lock().by_index.keys().cloned().collect();
+      let others: Vec<PathBuf> = others
+         .iter()
+         .flat_map(|index| self.shared.list_copies(index))
+         .map(|(path, _)| path)
+         .filter(|path| !is_chosen.contains(path))
+         .collect();
+
+      for_each_file(others, |path| {
+         let _ = File::open(path).map(|file| drop_pages(&file));
+         0
+      })
+      .await;
+
+      // The most wanted are read last, so that they are the last to leave the page cache.
+      for_each_file(chosen.into_iter().rev().collect(), |path| read_through(path).unwrap_or(0)).await
+   }
+
    /// The indexes that lost copies to make room since the last call.
    pub fn take_evicted(&self) -> Vec<String> {
       self.shared.lock().evicted.drain().collect()
@@ -540,6 +579,21 @@ impl Shared {
 
    fn get_path(&self, key: &str, copy: u64) -> PathBuf {
       self.options.directory.join(format!("{}-{copy}", hex::encode(Sha256::digest(key.as_bytes()))))
+   }
+
+   /// The files of an index's whole copies and their sizes, smallest first.
+   fn list_copies(&self, index: &str) -> Vec<(PathBuf, u64)> {
+      let state = self.lock();
+      let keys = state.by_index.get(index).into_iter().flat_map(|group| &group.keys);
+      let mut copies: Vec<(PathBuf, u64)> = keys
+         .filter_map(|key| match state.entries.get(key)?.status {
+            Status::Ready { size, copy, .. } => Some((self.get_path(key, copy), size)),
+            _ => None,
+         })
+         .collect();
+
+      copies.sort_by_key(|(_, size)| *size);
+      copies
    }
 
    /// Forget an entry, and leave the file of its copy for the copier to delete.
@@ -996,6 +1050,44 @@ fn read_copy(file: &File, size: u64, range: Option<ByteRange>) -> Result<Bytes> 
 
    file.read_exact_at(&mut buffer, offset).map_err(to_error)?;
    Ok(Bytes::from(buffer))
+}
+
+/// Run work on files, several at a time and in order, on threads that can wait for the disk.
+/// Returns the sum of what it returns.
+async fn for_each_file(paths: Vec<PathBuf>, work: impl Fn(&Path) -> u64 + Send + Copy + 'static) -> u64 {
+   stream::iter(paths)
+      .map(|path| tokio::task::spawn_blocking(move || work(&path)))
+      .buffer_unordered(PRELOADS_IN_FLIGHT)
+      .map(|done| done.unwrap_or(0))
+      .fold(0, |sum, done| async move { sum + done })
+      .await
+}
+
+/// Give up the pages of a file that the page cache has. They are clean, because a copy is
+/// flushed when it is made.
+#[cfg(target_os = "linux")]
+fn drop_pages(file: &File) {
+   use std::os::fd::AsRawFd;
+
+   // SAFETY: the descriptor is open while `file` lives.
+   unsafe { libc::posix_fadvise(file.as_raw_fd(), 0, 0, libc::POSIX_FADV_DONTNEED) };
+}
+
+#[cfg(not(target_os = "linux"))]
+fn drop_pages(_: &File) {}
+
+/// Read a file to its end, and return its length.
+fn read_through(path: &Path) -> std::io::Result<u64> {
+   let file = File::open(path)?;
+   let mut buffer = vec![0u8; 1024 * 1024];
+   let mut offset = 0;
+
+   loop {
+      match file.read_at(&mut buffer, offset)? {
+         0 => return Ok(offset),
+         read => offset += read as u64,
+      }
+   }
 }
 
 #[async_trait]
@@ -1483,6 +1575,25 @@ mod tests {
       store.copy_index(&to_objects(&keys[..1]), CopyReason::Chosen, true);
       store.retain_index("a", &HashSet::new());
       assert_eq!(store.get_room("b"), 4 * BODY_BYTES);
+      std::fs::remove_dir_all(&root).unwrap();
+   }
+
+   #[tokio::test]
+   async fn preloads_the_most_wanted_copies_that_fit() {
+      let root = make_root();
+      let keys = ["indexes/a/s/1", "indexes/a/s/2", "indexes/b/s/1", "indexes/b/s/2"];
+      let (store, _, _, _) = make_shared(&root, &keys, 4).await;
+
+      store.copy_index(&to_objects(&keys), CopyReason::Chosen, true);
+      wait_until_stopped(&store).await;
+
+      for (indexes, room, read) in
+         [(vec!["a", "b"], 10, 4), (vec!["b", "a"], 3, 3), (vec!["a"], 10, 2), (vec!["none"], 10, 0), (vec!["a"], 0, 0)]
+      {
+         let indexes: Vec<String> = indexes.into_iter().map(str::to_string).collect();
+
+         assert_eq!(store.preload(&indexes, room * BODY_BYTES).await, read * BODY_BYTES, "{indexes:?} in {room}");
+      }
       std::fs::remove_dir_all(&root).unwrap();
    }
 

@@ -98,11 +98,20 @@ next search of that index looks too.
 
 ## Start and stop
 
-`/readyz` answers 200 when the server has read its bucket one time, and each index of the
-start list is local or does not exist. After `READY_WARM_TIMEOUT_S`, it does not wait for
-the copies. Use `/readyz` for a load balancer, and `/healthz` to decide whether to replace
-the process. `/healthz` reads no storage, so a storage fault does not replace every
-server.
+`/readyz` answers 200 after these steps:
+
+   1. The server reads its bucket one time.
+   2. It copies each index of the start list that exists and that fits. The most wanted is
+      the last, because the system can still have the last files in memory.
+   3. It gives up the pages of the other copies that are in memory, and reads the copies
+      one time, the most wanted first in line for the memory that the container has left,
+      so that the first searches do not wait for the disk. Copies that are still in memory
+      cost no time. This step is only on Linux.
+
+After `READY_WARM_TIMEOUT_S`, it does not wait for steps 2 and 3. Then the most wanted
+indexes can be the ones that are not local yet, so give it more time than the steps take.
+Use `/readyz` for a load balancer, and `/healthz` to decide whether to replace the
+process. `/healthz` reads no storage, so a storage fault does not replace every server.
 
 On SIGTERM or SIGINT, the server does these steps:
 
@@ -143,7 +152,7 @@ the free disk.
 | `WARM_INDEXES` | None | Comma-separated indexes to copy at the start, most wanted first |
 | `WARM_OBJECTS` | `all` | `all`, or `vectors` for only the small objects and the vector objects |
 | `MAX_SWITCH_DELAY_S` | 300 | The limit of copy, then switch, at most 900. 0 turns it off |
-| `READY_WARM_TIMEOUT_S` | 900 | How long `/readyz` waits for the start list |
+| `READY_WARM_TIMEOUT_S` | 900 | How long `/readyz` waits for the start list ([start and stop](#start-and-stop)) |
 | `DRAIN_DELAY_S` | 10 | [Start and stop](#start-and-stop) |
 | `SHUTDOWN_GRACE_S` | 30 | [Start and stop](#start-and-stop) |
 | `METRICS_INTERVAL_S` | 60 | The time between two metric records |
@@ -198,7 +207,8 @@ container. Measure your own indexes.
      far behind at 15 searches per second.
    * **Time to start.** The copies of all 188 GB took 5 to 6 minutes at 500 MB/s. They
      would take about 25 minutes at 125 MB/s, which is longer than the default of
-     `READY_WARM_TIMEOUT_S`.
+     `READY_WARM_TIMEOUT_S`. The read of the copies adds at most the time that the disk
+     needs for what fits in memory: 36 GB took 108 s.
 
 ## Logs and metrics
 

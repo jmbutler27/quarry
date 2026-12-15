@@ -11,6 +11,10 @@ use serde::Serialize;
 
 const CGROUP_MEMORY: &str = "/sys/fs/cgroup/memory.stat";
 
+/// The container's limit of memory, in versions 2 and 1 of cgroups. It is no number, or a
+/// very large one, when there is none.
+const CGROUP_LIMITS: [&str; 2] = ["/sys/fs/cgroup/memory.max", "/sys/fs/cgroup/memory/memory.limit_in_bytes"];
+
 /// Memory and reads from disk. A value that the system does not give is absent: the memory
 /// of the container and the open files are known only on Linux.
 #[derive(Debug, Clone, Copy, Default, Serialize)]
@@ -58,6 +62,18 @@ pub fn read_process_stats() -> ProcessStats {
       major_faults: get_usage().ru_majflt as u64,
       disk_read_bytes: find_number(&io, "read_bytes:"),
    }
+}
+
+/// The memory that the system leaves for the page cache, beside this process: the limit of the
+/// container, or the memory of the machine when that is less, without what the process holds.
+/// `None` when the system does not tell.
+pub fn find_page_cache_room() -> Option<u64> {
+   let read = |path: &str| std::fs::read_to_string(path).unwrap_or_default();
+   let total = find_number(&read("/proc/meminfo"), "MemTotal:")? * 1024;
+   let held = find_number(&read("/proc/self/status"), "RssAnon:")? * 1024;
+   let limits = CGROUP_LIMITS.iter().filter_map(|path| read(path).trim().parse::<u64>().ok());
+
+   Some(limits.fold(total, u64::min).saturating_sub(held))
 }
 
 /// Raise the process's limit of open files as far as the system allows, and return it.

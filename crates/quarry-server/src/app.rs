@@ -14,12 +14,15 @@ use tokio::time::Instant;
 use crate::admission::Admission;
 use crate::config::Config;
 use crate::keeper::Keeper;
-use crate::process::read_process_stats;
+use crate::process::{find_page_cache_room, read_process_stats};
 use crate::records::{Gauge, Metrics};
 use crate::stores::Stores;
 
 /// How often the server tries to read the store until it succeeds once.
 const STORE_RETRY: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// How often the server looks whether the copies of the start list are done.
+const START_POLL: std::time::Duration = std::time::Duration::from_millis(100);
 
 /// Run work in the background, and start it again if it panics: without the keeper, the
 /// server would answer from ever older epochs and look healthy.
@@ -46,6 +49,7 @@ pub struct App {
    disk_cache: Arc<DiskCache>,
    started_at: Instant,
    has_read_store: AtomicBool,
+   has_preloaded: AtomicBool,
    was_ready: AtomicBool,
    is_stopping: AtomicBool,
    is_closed: AtomicBool,
@@ -80,6 +84,7 @@ impl App {
          disk_cache: stores.disk_cache,
          started_at: Instant::now(),
          has_read_store: AtomicBool::new(false),
+         has_preloaded: AtomicBool::new(false),
          was_ready: AtomicBool::new(false),
          is_stopping: AtomicBool::new(false),
          is_closed: AtomicBool::new(false),
@@ -88,10 +93,11 @@ impl App {
 
    /// Start the work that goes on beside the requests.
    pub fn start(self: &Arc<Self>) {
-      let (keeper, store, metrics) = (self.keeper.clone(), self.clone(), self.clone());
+      let (keeper, store, copies, metrics) = (self.keeper.clone(), self.clone(), self.clone(), self.clone());
 
       keep_running("the keeper", move || keeper.clone().run());
       keep_running("the first read of the store", move || store.clone().read_store_once());
+      keep_running("the first read of the copies", move || copies.clone().preload_start_list());
       keep_running("the metrics", move || metrics.clone().write_metrics());
    }
 
@@ -109,6 +115,26 @@ impl App {
 
          tokio::time::sleep(STORE_RETRY).await;
       }
+   }
+
+   /// Read the copies of the start list once when they are done, as far as they fit in memory,
+   /// so that the first searches do not wait for the disk.
+   async fn preload_start_list(self: Arc<Self>) {
+      while !self.keeper.is_start_list_done() {
+         tokio::time::sleep(START_POLL).await;
+      }
+
+      if let Some(room) = find_page_cache_room() {
+         // The memory cache is still empty. Full, it holds about 1.35 bytes for each of its
+         // own, and the last tenth is for what nothing else here counts.
+         let room = room.saturating_sub(self.config.cache_bytes * 135 / 100) * 9 / 10;
+         let started = Instant::now();
+         let bytes = self.replica.preload(&self.config.warm_indexes, room).await;
+
+         eprintln!("read {} MB of local copies into memory in {:.1} s", bytes / 1_000_000, started.elapsed().as_secs_f64());
+      }
+
+      self.has_preloaded.store(true, Ordering::SeqCst);
    }
 
    async fn write_metrics(self: Arc<Self>) {
@@ -136,7 +162,7 @@ impl App {
       }
 
       let has_waited = self.started_at.elapsed() >= self.config.ready_warm_timeout;
-      let is_ready = self.has_read_store.load(Ordering::SeqCst) && (has_waited || self.keeper.is_start_list_done());
+      let is_ready = self.has_read_store.load(Ordering::SeqCst) && (has_waited || self.has_preloaded.load(Ordering::SeqCst));
 
       self.was_ready.store(is_ready, Ordering::SeqCst);
       is_ready
