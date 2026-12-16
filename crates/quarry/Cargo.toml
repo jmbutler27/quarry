@@ -46,6 +46,9 @@ time = { version = "0.3", features = [ "formatting", "parsing", "macros" ] }
 tokio = { version = "1", features = [ "fs", "io-util", "macros", "rt", "rt-multi-thread", "sync", "time" ] }
 unicode-normalization = "0.1.26"
 
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
+
 [dev-dependencies]
 aws-smithy-runtime-api = { version = "1", features = [ "client" ] }
 rustls = { version = "0.23", default-features = false, features = [ "ring", "std", "tls12" ] }

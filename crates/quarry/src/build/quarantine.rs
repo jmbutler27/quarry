@@ -17,6 +17,7 @@ pub const REASON_ROLLED_BACK: &str = "rolled back";
 pub const REASON_SCHEMA_HASH: &str = "schemaHash mismatch";
 pub const REASON_OPEN_TOO_LONG: &str = "transaction was open longer than maxTransactionSeconds";
 pub const REASON_NO_INDEX: &str = "the index does not exist yet; only a replace can create it";
+pub const REASON_DELETED: &str = "the index was deleted after the transaction began";
 pub const REASON_EMPTYING_REPLACE: &str = "every upsert in the replace is stale, so it would empty the index";
 
 /// Why a whole transaction is rejected: the object at fault (a part, when one part is,

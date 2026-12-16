@@ -74,6 +74,24 @@ languages of each region. Such a deployment lists those indexes in `WARM_INDEXES
 each new instance copies them to its local replica after its first responses
 ([warming a new worker](query.md#warming-a-new-worker)).
 
+### One tier
+
+The remote mode can run with one general-purpose bucket that is both tiers, for a
+long-lived server that keeps the indexes on its local disk. Then the serving tier needs no
+low latency, and the second copy of each object has no purpose. The option is explicit. It
+is `has_one_tier` in the engine's options, `ONE_BUCKET` for the
+[Lambda hosts](#environment-variables), and `--one-bucket` for the
+[command](#options-of-every-command). The Node.js binding uses it when `open` gets a
+`durableBucket` and no `servingBucket`. With it:
+
+   * A build writes each object one time, and copies none to a serving tier.
+   * A rollback checks and writes one store.
+   * Garbage collection deletes each object one time, and does no serving-tier sweep.
+
+Give every host of an index the same value. A build with this option leaves nothing in a
+separate serving bucket, so a query host that has one reads each new object from the
+durable tier, after a failed read of the serving tier.
+
 ## Change sources
 
 Every change source calls the build host with an index identifier. Only commit records
@@ -136,9 +154,13 @@ are the same kind of program.
 | `get` | `quarry get <index> <id>…`. **Planned, not built:** `quarry serve` | The same function as `search` |
 | `suggest` | `quarry suggest`, which prints the [rewrites](query.md#suggestions-without-a-search) of one request | The same function as `search` |
 | `build` | `quarry build <index>`, which builds one index once, or `quarry build --watch`, which runs the file-system watcher (or, against remote storage, the poller) plus the sweep and builds every index it is woken for | A Lambda function that commit-record notifications and the scheduled sweep trigger, for deltas within the epoch caps. A replace's rebuild, a merge, and a transaction over the epoch caps can take longer than one invocation. They run as stored tasks in the `parallel` [rebuild mode](builder.md#rebuild-modes) on the same functions. When an invocation returns `inProgress` or fails with [`QuarryYield`](#the-build-host), whatever runs the function starts it again immediately. The sweep resumes any job that stays unfinished |
-| `run_rebuild_task` | `quarry build --rebuild-mode parallel --rebuild-workers <n>`, which runs that many tasks at once in child processes | A function that the build function's `run_rebuild_tasks` hook invokes once per task, so a stage's tasks run on many instances at once |
+| `run_rebuild_task` | `quarry build --rebuild-mode parallel --rebuild-workers <n>`, which runs that many tasks at once in child processes | A function that the build function invokes once per task ([workers](builder.md#workers)), so a stage's tasks run on many instances at once |
 | `gc` | `quarry gc <index>`, which also sweeps the serving tier | A Lambda function that a deployment runs on a schedule, the [gc host](#the-gc-host). Every run also sweeps the serving tier ([data objects](garbage-collection.md#step-3-data-objects)) |
 | `rollback` | `quarry rollback <index> <epoch>`, which runs the [rollback](builder.md#rollback) builder job to restore that epoch | A call of the build function that an operator invokes. The call must run within `maxDeltaSeconds` |
+
+The [search server](server.md) is a second remote host of `search`, `get`, and `suggest`.
+It is a long-lived process that answers HTTP requests, for steady traffic and for indexes
+in [one tier](#one-tier).
 
 A rollback can find that the claim of the next epoch is held, for example by a merge in
 progress. Such a rollback reports `claimHeld` and changes nothing. The operator runs the
@@ -199,12 +221,14 @@ of three forms: inline JSON, `@path` to read a file, or `-` to read standard inp
 | Option | Environment variable | Default | Meaning |
 | --- | --- | --- | --- |
 | `--data <dir>` | `QUARRY_DATA` | `./quarry-data` | The local directory that holds `durable/` and `serving/` |
-| `--durable-bucket <name>` | `QUARRY_DURABLE_BUCKET` | None | Use this S3 bucket as the durable tier instead of `--data`. Give this option and `--serving-bucket` together, or give neither |
+| `--durable-bucket <name>` | `QUARRY_DURABLE_BUCKET` | None | Use this S3 bucket as the durable tier instead of `--data`. Give this option with `--serving-bucket` or with `--one-bucket` |
 | `--serving-bucket <name>` | `QUARRY_SERVING_BUCKET` | None | Use this S3 bucket as the serving tier instead of `--data` |
+| `--one-bucket` | `QUARRY_ONE_BUCKET` | Off | The durable bucket is the serving tier too ([one tier](#one-tier)) |
 | `--allow-bucket <name>` | `QUARRY_ALLOWED_BUCKETS` | None | A bucket the command may use ([the safety allow list](#the-safety-allow-list)). Repeat the option or separate names with commas |
 | `--rebuild-mode <mode>` | None | `single` | How a replace's rebuild runs: `single`, `serial`, or `parallel` ([rebuild modes](builder.md#rebuild-modes)) |
 | `--rebuild-budget <seconds>` | None | 600 | How long a serial rebuild runs per invocation |
 | `--max-segment-units <n>` | None | The builder's own | Units (documents plus children) per base segment |
+| `--max-segment-mb <n>` | None | None | MiB that the documents of one base segment can take in memory while it is written ([bounded memory](builder.md#bounded-memory)) |
 | `--rebuild-workers <n>` | None | None | With `--rebuild-mode parallel`, run stored rebuild tasks in this many child processes |
 
 ### Commands
@@ -216,6 +240,7 @@ of three forms: inline JSON, `@path` to read a file, or `-` to read standard inp
 | `quarry query <request>` | Runs one search; the request names its index | The response |
 | `quarry get <index> <id>… [--epoch <n>] [--claims <claims>]` | Reads documents by ID, from epoch `<n>` instead of the newest, as a caller with these claims | The documents and versions |
 | `quarry gc <index>` | Collects one index's garbage, and sweeps the serving tier | A collection record |
+| `quarry mirror <index>` or `quarry mirror --all` | Copies the newest epoch of one index, or of every index, to another bucket ([the region mirror](mirror.md#the-command)) | A mirror record for each index |
 | `quarry rollback <index> <epoch>` | Restores an epoch in the retention set as the next epoch | A build record |
 | `quarry load <index> <file>… --schema <path> [--replace-version <n>] [--compress-parts]` | Commits the upserts in JSON Lines files as one replace, to load a test corpus | `{ index, commit, upserts }` |
 | `quarry write <index> [<file>…] [--delete-where <filter>]… [--delete-version <n>] [--compress-parts]` | Commits the upserts in JSON Lines files as one transaction against the live schema, after optional filter deletes | `{ index, commit, upserts, filterDeletes }` |
@@ -253,7 +278,11 @@ The options are:
 
 ## Lambda hosts
 
-The `quarry-lambda` crate builds one `bootstrap` binary for four function hosts.
+The `quarry-lambda` crate builds one `bootstrap` binary for five function hosts. The npm
+package has it for x64 and for arm64 ([the files](../crates/quarry-node/README.md)). One
+architecture can search an index that the other built, and only the last digit of a score
+can differ between them.
+
 `QUARRY_HOST` selects the host. Any value other than these stops the function at startup:
 
 | `QUARRY_HOST` | Host | Does |
@@ -262,18 +291,20 @@ The `quarry-lambda` crate builds one `bootstrap` binary for four function hosts.
 | `build` | [Build host](#the-build-host) | Builds the indexes that its event names, and gives the tasks of a stored-task job to the task function |
 | `task` | [Task host](#the-task-host) | Runs one stored rebuild or merge task |
 | `gc` | [Gc host](#the-gc-host) | Collects the garbage of the index that its event names, or of every index |
+| `mirror` | [Mirror host](mirror.md#the-lambda-host) | Copies new epochs to a bucket in another region. Of the variables below, it reads only `THREADS` |
 
 ### Environment variables
 
-A number that does not parse is the same as an unset variable. Every host needs both
-buckets.
+A number that does not parse is the same as an unset variable.
 
 | Variable | Used by | Default | Meaning |
 | --- | --- | --- | --- |
 | `DURABLE_BUCKET` | Every host | Required | The durable tier's bucket |
-| `SERVING_BUCKET` | Every host | Required | The serving tier's bucket. The query host reads it through the S3 Express One Zone adapter, and the other hosts through the S3 adapter |
+| `ONE_BUCKET` | Every host | Off | The durable bucket is the serving tier too, and `SERVING_BUCKET` is not read ([one tier](#one-tier)). Only `true` turns it on |
+| `SERVING_BUCKET` | Every host | Required without `ONE_BUCKET` | The serving tier's bucket. The query host reads it through the S3 Express One Zone adapter, and the other hosts through the S3 adapter |
 | `THREADS` | Every host | 1 | Runtime worker threads. 1 runs a single-threaded runtime |
-| `MAX_SEGMENT_UNITS` | Build, task | The builder's default | The most units (documents plus children) one segment of a rebuild or a merge holds, which bounds the memory of the task that writes it ([rebuild modes](builder.md#rebuild-modes)). Lower it for an index with large documents |
+| `MAX_SEGMENT_UNITS` | Build, task | The builder's default | The most units (documents plus children) one segment of a rebuild or a merge holds, which bounds the memory of the task that writes it ([rebuild modes](builder.md#rebuild-modes)). |
+| `MAX_SEGMENT_MB` | Build, task | 3072 | The most MiB that the documents of one such segment can take in memory, by [estimate](builder.md#bounded-memory). The task then uses about twice that. The default is for a task function with 8 GB or more. Give both functions the same value, about a third of the memory of the task function |
 | `MAX_SOCKETS` | Query | 64 | Serving-tier reads in flight at once |
 | `CACHE_MB` | Query | The engine's default | The in-memory block cache's size, in MiB ([the caches](query.md#the-caches)) |
 | `WARM_SERVING` | Query | On | Opens the serving tier's connection and session as an engine starts, while a cold query lists the log. Only `false` turns it off |
@@ -286,10 +317,12 @@ buckets.
 | `WARM_INDEXES` | Query | None | Comma-separated indexes to copy to the replica as an environment starts, most wanted first; needs `REPLICA_MB` ([warming a new worker](query.md#warming-a-new-worker)) |
 | `WARM_AFTER_MS` | Query | 5000 | How long after each response background copies may run; 0 turns this off |
 | `TASK_FUNCTION` | Build | None | The function that runs stored tasks. A build that reaches a stage of stored tasks fails without it |
+| `MAX_TASKS_IN_FLIGHT` | Build | 100 | The most tasks that one invocation runs at once |
+| `BUILD_QUEUE_URL` | Build | None | The SQS queue that gives the host its events, to which it sends what is left to build ([builds from a queue](#builds-from-a-queue)) |
 
-Function failures carry an error type. Every host reports `QuarryError`, and the build and
-gc hosts also report `QuarryYield` ([build host](#the-build-host),
-[gc host](#the-gc-host)).
+Function failures carry an error type. Every host reports `QuarryError`, and the build,
+gc, and mirror hosts also report `QuarryYield` ([build host](#the-build-host),
+[gc host](#the-gc-host), [mirror host](mirror.md#the-lambda-host)).
 
 ### The query host
 
@@ -352,9 +385,22 @@ invocation. The event tells the host what to build:
 | An S3 event notification, `{ "Records": [ … ] }` | Builds each index named by a `changes/{indexId}/commits/…` key, and ignores other keys | An array of build records |
 | Anything else, such as a scheduled sweep | Builds every index with a folder under `changes/` | An array of build records |
 
-For every event except a rollback, the host also writes its build records to its log. For
-each task of a stage, the host invokes `TASK_FUNCTION` one time, and it waits for all of
-the tasks.
+For every event except a rollback, the host also writes its build records to its log.
+
+**Workers.** The host invokes `TASK_FUNCTION` for each task of a stage, at most
+`MAX_TASKS_IN_FLIGHT` at once ([workers](builder.md#workers)).
+
+   * **The cap on all builds together** is the reserved concurrency of the task function.
+     Thus a throttled invoke is normal. The host waits, with a random part in each wait,
+     and tries again. That is not a failure of the task. When no worker comes free in the
+     time left, the host [yields](#the-build-host).
+   * **The time left.** The host keeps 1.5 times the time of the longest task of the stage
+     so far, or 12 minutes until one has ended, and starts no task with less. Only the
+     first tasks of an invocation, as many as run at once, always start, so that each
+     invocation makes progress.
+   * **A function error** means that the worker is gone, so the host tries the task
+     [again](builder.md#attempts-and-rejection). It writes the error to its log with
+     `failedTask`.
 
 **A failed index** does not stop the other indexes. After the host tries every index, it
 writes its build records to its log, and it fails the invocation with `QuarryError`. The
@@ -366,13 +412,74 @@ has, and then fails the invocation with the error type `QuarryYield` instead of
 `QuarryError`. This is not a failure. Whatever runs the function, such as a workflow,
 should run it again with a full invocation. The stored task outputs stay, and the builder
 claims the epoch only after every task is done. Nothing in `quarry-lambda` starts that
-next run.
+next run, unless the builds come [from a queue](#builds-from-a-queue).
+
+### Builds from a queue
+
+With `BUILD_QUEUE_URL`, the host gets its work from an SQS queue, and no workflow is
+needed. What a build leaves for later, the host sends to the queue itself, and then the
+invocation succeeds.
+
+| What came of the build | What the host sends |
+| --- | --- |
+| All is built, or nothing was pending | Nothing |
+| The time ran out (`QuarryYield` without a queue), also between two epochs of many | The index again, at once |
+| No worker was free in the time left | The index again, after 60 seconds |
+| Another builder holds the claim | The index again, when the lease of that claim ends, after 900 seconds at most. The other builder finds the new transactions too, so this is for the case that it dies |
+| Others run the tasks that are left | The index again, after 60 seconds |
+| A fault | Nothing. The invocation fails, and the queue gives the message again |
+
+A message has one of these bodies:
+
+   * `{ "index": "articles" }`. The host adds `round` to the messages that it sends. After
+     100 rounds that each got somewhere, the build of the index fails.
+   * An S3 event notification, as S3 sends it to the queue. The host builds the index when
+     the key is that of a commit record. It ignores every other key, such as the ones
+     under `parts/`, with no request to storage.
+   * Anything else, such as a scheduled event. The host then builds nothing. It looks at
+     every index, and sends a message for each one that has pending transactions or a due
+     merge. Thus a slow index holds up no other. The schedule can also invoke the host
+     itself.
+
+Two messages for one index are harmless: [claims](builder.md#claims) and the log decide,
+as they do without a queue. But messages can add up. Each commit during a long rebuild
+sends one more notification, and each of these comes back until the rebuild ends. They
+cost short invocations, and stop when the index has no more to build.
+
+**A build that waits for a worker** is no fault, so it fails no invocation, and it can
+wait as long as other builds have all the workers. Each round that ends early writes a
+line to the log, and `reason` tells when no worker was free:
+
+```json
+{ "yielded": "articles", "round": 0, "reason": "no worker was free for the write stage" }
+```
+
+`round` does not rise while a build only waits, and no line tells how long it has waited.
+To find a build that waits too long, look from time to time at `pending.oldest` of the
+[index status](producers.md#index-status). It is the commit ID of the oldest transaction
+that is not applied, and its time is in the ID. Set an alarm on its age, above the time of
+your longest build. Do not use the age of the oldest message in the queue: each round
+sends a new message, so that age starts again.
+
+Set up these parts:
+
+   * **A standard queue, not FIFO.** S3 sends no notifications to a FIFO queue, and a FIFO
+     queue has no delay for one message.
+   * **One message for each invocation** (batch size 1), so that an index has all of the
+     time. The maximum concurrency of the event source is the number of builds at once.
+   * **A visibility timeout** of 6 times the timeout of the function, as AWS advises. A
+     build that crashes waits that long. The next schedule finds it sooner.
+   * **A dead-letter queue** after 5 receives, with an alarm.
+   * **Recursion allowed on the build function.** The function sends messages to the queue
+     that invokes it. Lambda takes that for a runaway loop, and stops it after about 16
+     rounds, unless the recursion configuration of the function is `Allow`.
+   * **Permissions:** `sqs:SendMessage` on the queue, and what Lambda needs to read it.
 
 ### The task host
 
 The build host invokes this function one time per task. The event is the task as the
 builder stored it, and the answer is `{ "ms": <wall time> }`. A failed task is a function
-failure, which fails the stage of the build host.
+failure, and the build host tries the task [again](#the-build-host).
 
 ### The gc host
 
@@ -433,9 +540,9 @@ The `quarry-node` crate is a host for Node.js programs: the npm package
 `@silvermine/quarry`. One `Quarry` object holds one engine and one producer. It gives a
 JavaScript program the producer API and the `search`, `suggest`, `get`, `build`, and `gc`
 entry points in the program's own process. The package also contains the `bootstrap` of
-the Lambda hosts for Linux x64. The [binding's README](../crates/quarry-node/README.md)
-describes its options and how to build it. [Quarry on AWS Lambda](lambda.md) tells how a
-function uses it.
+the Lambda hosts, and the [search server](server.md). The [binding's
+README](../crates/quarry-node/README.md) describes its options and how to build it.
+[Quarry on AWS Lambda](lambda.md) tells how a function uses it.
 
 ## The safety allow list
 

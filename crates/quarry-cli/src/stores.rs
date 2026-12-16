@@ -8,12 +8,16 @@ use std::sync::Arc;
 use quarry::storage::blob_store::BlobStore;
 use quarry::storage::fs_blob_store::FsBlobStore;
 use quarry::storage::s3_blob_store::S3BlobStore;
+use quarry::storage::s3_client::make_s3_client;
 
 /// Where the tiers live, as the command line gave it.
 pub struct StoreConfig {
    pub data: PathBuf,
    pub durable_bucket: Option<String>,
    pub serving_bucket: Option<String>,
+
+   /// Whether the durable bucket is the serving tier too.
+   pub has_one_bucket: bool,
    pub allowed_buckets: Vec<String>,
 }
 
@@ -28,6 +32,7 @@ pub struct Stores {
    pub tiers: Tiers,
    pub durable: Arc<dyn BlobStore>,
    pub serving: Arc<dyn BlobStore>,
+   pub has_one_tier: bool,
 }
 
 /// Checks the buckets against the allow list. It runs before any client exists, so a
@@ -63,9 +68,11 @@ impl Stores {
 }
 
 pub async fn open_stores(config: &StoreConfig) -> Result<Stores, String> {
-   match (&config.durable_bucket, &config.serving_bucket) {
-      (None, None) => Ok(open_local(&config.data)),
-      (Some(durable), Some(serving)) => open_remote(durable, serving, &config.allowed_buckets).await,
+   match (&config.durable_bucket, &config.serving_bucket, config.has_one_bucket) {
+      (None, None, false) => Ok(open_local(&config.data)),
+      (Some(durable), Some(serving), false) => open_remote(durable, serving, false, &config.allowed_buckets).await,
+      (Some(bucket), None, true) => open_remote(bucket, bucket, true, &config.allowed_buckets).await,
+      (_, _, true) => Err("--one-bucket needs --durable-bucket, and takes no --serving-bucket".to_string()),
       _ => Err("--durable-bucket and --serving-bucket must be given together".to_string()),
    }
 }
@@ -78,20 +85,21 @@ fn open_local(data: &std::path::Path) -> Stores {
    Stores {
       durable: Arc::new(FsBlobStore::new(&durable_root)),
       serving: Arc::new(FsBlobStore::new(&serving_root)),
+      has_one_tier: false,
       tiers: Tiers::Local { durable_root, serving_root },
    }
 }
 
-async fn open_remote(durable: &str, serving: &str, allowed: &[String]) -> Result<Stores, String> {
+async fn open_remote(durable: &str, serving: &str, has_one_tier: bool, allowed: &[String]) -> Result<Stores, String> {
    check_allowed(&[durable, serving], allowed)?;
 
-   let config = aws_config::load_defaults(aws_config::BehaviorVersion::latest()).await;
-   let client = aws_sdk_s3::Client::new(&config);
+   let client = make_s3_client(None).await;
 
    Ok(Stores {
       tiers: Tiers::Remote,
       durable: Arc::new(S3BlobStore::new(client.clone(), durable.to_string())),
       serving: Arc::new(S3BlobStore::new(client, serving.to_string())),
+      has_one_tier,
    })
 }
 
@@ -111,6 +119,23 @@ mod tests {
 
       assert!(err.contains("prod-serving"));
       assert!(!err.contains("dev-durable,"));
+   }
+
+   #[tokio::test]
+   async fn one_bucket_mode_takes_exactly_one_bucket() {
+      let config = |durable: Option<&str>, serving: Option<&str>, has_one_bucket| StoreConfig {
+         data: PathBuf::from("data"),
+         durable_bucket: durable.map(str::to_string),
+         serving_bucket: serving.map(str::to_string),
+         has_one_bucket,
+         allowed_buckets: vec!["dev".to_string()],
+      };
+
+      assert!(open_stores(&config(None, None, true)).await.is_err());
+      assert!(open_stores(&config(Some("dev"), Some("dev"), true)).await.is_err());
+      assert!(open_stores(&config(Some("dev"), None, false)).await.is_err());
+      assert!(open_stores(&config(Some("other"), None, true)).await.is_err_and(|err| err.contains("allow list")));
+      assert!(open_stores(&config(Some("dev"), None, true)).await.is_ok_and(|stores| stores.has_one_tier));
    }
 
    #[test]

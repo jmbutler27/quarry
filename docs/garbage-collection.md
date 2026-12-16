@@ -59,7 +59,8 @@ A run does seven steps in order.
 From the log listing, the retention set is:
 
    * the newest epoch;
-   * its parent (the epoch its manifest's `parentEpoch` names), if that entry exists;
+   * its parent (the epoch its manifest's `parentEpoch` names), if that entry exists, and
+     if the newest epoch does not [delete the index](producers.md#deleting-an-index);
    * every epoch superseded less than `rollbackSeconds` ago, among the newest 1,000
      entries.
 
@@ -123,7 +124,8 @@ short, so a cold listing of the log is one or two pages.
 ### Step 3: data objects
 
 List the durable tier's `indexes/{indexId}/segments/`, `shared/`, `tombstones/`,
-`deletes/`, `state/`, and `synonyms/`. Delete every object that meets all four conditions:
+`deletes/`, `state/`, and `synonyms/`. Delete every object that meets all four conditions,
+after a [deletion notice](#deletion-notices):
 
    * **Unreferenced:** no log entry that remains after step 2 references it. An entry
      references exactly its segments' files and its
@@ -176,6 +178,26 @@ the log entry that committed its segments references them. After the job is supe
 rejected, its segments are unreferenced objects like any other, and the conditions above
 delete them.
 
+#### Deletion notices
+
+A [mirror](mirror.md) can find that its target already has an object that no epoch there
+references, such as an object of a run that stopped. It does not copy that object again,
+and then it commits an epoch that references it. A collection run that read the markers
+before the mirror wrote its own could delete the object in between. Thus each side writes
+before it reads:
+
+   1. The collector writes a notice, `indexes/{indexId}/sweeps/{ksuid}.json`, with
+      `{ "objects": [ … ] }`: every object that it is about to delete.
+   2. It reads the markers again, and keeps each object that one of them lists now.
+   3. It deletes the other objects, for at most 30 minutes after the notice. The next run
+      deletes what is left.
+   4. It deletes the notice.
+
+A mirror writes its [marker](#step-2-log-entries) first, and then reads the notices. Thus
+either the collector finds the marker, or the mirror finds the notice and waits. A mirror
+ignores a notice older than an hour, such as that of a collector that crashed, and the
+next collection run deletes it. A run that has nothing to delete writes no notice.
+
 Then delete markers older than a day. A day is longer than every grace period (below). A
 day also keeps each marker's `builder` available for as long as builders count failed
 claims.
@@ -208,7 +230,9 @@ List `changes/{indexId}/commits/` and compute the **cut**. The cut is the earlie
 commit-record timestamp that any remaining epoch could still need. It is the minimum of
 W(*m*) for every remaining log entry *m*. W(*m*) is the start of the entry's
 [window](builder.md#the-window), read from its state object. A replace is a commit record
-like any other, so it needs no rule of its own.
+like any other, so it needs no rule of its own. For an entry that deletes the index,
+W(*m*) is at least the second of the delete, because nothing committed before it can apply
+after it.
 
 Delete each commit record that meets both conditions:
 
@@ -365,6 +389,12 @@ This list gives each party that could still need an object, and what protects th
      could apply names it. By then, any commit that it makes is rejected as open too long.
      If the commit arrives after its parts are gone, it is rejected as missing a part. In
      both cases, it is rejected whole, never applied in part.
+
+   * **A mirror that commits an epoch here.** It writes a marker of the epoch's objects
+     before it looks for the first of them, and commits before half of the marker's grace
+     period has passed. A [deletion notice](#deletion-notices) covers a collection run
+     that started before the marker. When a copy takes longer than that half, the mirror
+     writes another marker and looks at each object again.
 
 The collector never needs a lock against builders or readers. Two collectors that run at
 the same time are harmless:

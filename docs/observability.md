@@ -15,7 +15,12 @@ parts:
      the cloud, the records become metrics and searchable logs. Locally, the records are
      printed or written to a file.
 
-Today, a search reports only its [`reads` counts](query.md#response).
+Today, a search reports only its [`reads` counts](query.md#response). To see each read,
+set the environment variable `QUARRY_READ_TRACE` to a file path before the process starts.
+Then every read that a search or a get makes appends one JSON line to that file: `key`,
+`offset` and `length` (null for a whole object), `bytes`, `us` (the microseconds that the
+read took), and `local` (true when a disk cache or a local replica answered it). The
+trace is for local analysis only: it slows each read.
 
 **Planned, not built:** the use of the same records for two purposes,
 [read-budget tests](testing.md#read-budget-tests) and production dashboards and alarms.
@@ -93,6 +98,7 @@ entry per round.
 | `phasesMs` | Wall time by phase. A rebuild or merge records its streaming passes: `winners` (a rebuild's pass that finds each document's winning operation), `statistics`, `pairs` (only when the schema has pair variants), and `write` ([bounded memory](builder.md#bounded-memory)); a rebuild run as stored tasks records `scan`, `statistics`, `pairs`, and `write` for the tasks this invocation ran. Every epoch the builder tries to commit records `commit`: writing objects, mirroring them, and creating the log entry. A rebuild or merge also records `sharedDictionary`, the part of `commit` that writes the [shared dictionary](formats/lexical.md#shared-dictionary-bssd) |
 | `droppedSurvivors` | The IDs of the documents a schema-changing [replace](producers.md#replace) dropped because they do not validate against its schema; omitted when there are none |
 | `reason` | Why the build stopped, for outcomes other than `committed`; omitted otherwise |
+| `retryAfterMs` | For `claimHeld`, how long the lease of the other builder's claim still lasts; omitted otherwise |
 
 A build record also reports a stuck merge. Merges are suspended when merge claims fail
 again and again ([builder](builder.md#failed-claims)). During that suspension, deltas

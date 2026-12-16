@@ -49,12 +49,16 @@ use crate::build::delta::{
    PendingTransaction,
 };
 use crate::build::log::{get_commit_record_key, get_commits_prefix, get_index_prefix, get_log_prefix, list_all};
-use crate::build::quarantine::{write_reports, REASON_BUILD_FAILURE, REASON_FUTURE_DATED, REASON_NO_INDEX, REASON_ROLLED_BACK};
-use crate::build::rebuild_job::{self, get_job_folder, get_merge_job_status, MergeJobStatus, RebuildMode, RebuildTask, MERGE_JOB};
+use crate::build::quarantine::{
+   write_reports, REASON_BUILD_FAILURE, REASON_DELETED, REASON_FUTURE_DATED, REASON_NO_INDEX, REASON_ROLLED_BACK,
+};
+use crate::build::rebuild_job::{
+   self, get_job_folder, get_merge_job_status, MergeJobStatus, RebuildMode, RebuildStage, RebuildTask, MERGE_JOB,
+};
 use crate::build::settings::{apply_settings_change, get_effective_settings, get_stored_settings, IndexSettings, DEFAULT_SETTINGS};
 use crate::build::state::{
-   advance_state, get_listing_start_after, get_window_start, is_future_dated, is_in_window, parse_state, serialize_state, HandledCommits,
-   StateObject,
+   advance_state, get_listing_start_after, get_name_seconds, get_window_start, is_future_dated, is_in_window, parse_state, serialize_state,
+   HandledCommits, RejectionList, StateObject,
 };
 use crate::clock::{Clock, SystemClock};
 use crate::errors::{QuarryError, Result};
@@ -77,6 +81,11 @@ pub use crate::build::quarantine::Rejection;
 
 /// Default bound on one base segment's units (docs/builder.md#bounded-memory).
 pub const DEFAULT_MAX_SEGMENT_UNITS: usize = 500_000;
+
+/// Without a limit of memory, only the units bound a segment.
+pub const DEFAULT_MAX_SEGMENT_BYTES: usize = usize::MAX;
+
+const DAY_MILLIS: f64 = 24.0 * 3_600_000.0;
 pub const DEFAULT_REBUILD_BUDGET_MILLIS: i64 = 600_000;
 
 /// How often a merge-capable host polls while it waits out a delta's claim.
@@ -101,6 +110,11 @@ pub struct EpochSnapshot {
 }
 
 impl EpochSnapshot {
+   /// Whether the index exists at this epoch, and is not deleted.
+   pub fn is_live(&self) -> bool {
+      self.manifest.deleted_at.is_none()
+   }
+
    /// Find a segment's entry as stored.
    pub fn get_raw_segment(&self, segment_id: &str) -> Option<&Value> {
       self.get_raw_segments().iter().find(|segment| segment.get("id").and_then(Value::as_str) == Some(segment_id))
@@ -117,6 +131,10 @@ pub struct JobContext<'a> {
    pub index_id: &'a str,
    pub durable: &'a Arc<dyn BlobStore>,
    pub serving: &'a Arc<dyn BlobStore>,
+
+   /// Where each served object is copied: the serving tier, or `None` when it is the
+   /// durable tier too.
+   pub copy_tier: Option<&'a dyn BlobStore>,
    pub clock: &'a Arc<dyn Clock>,
    pub random: &'a Arc<dyn RandomSource>,
 
@@ -134,6 +152,9 @@ pub struct JobContext<'a> {
    /// against: a replace's own, or epoch N's.
    pub schema: Option<&'a IndexSchema>,
    pub max_segment_units: usize,
+
+   /// The most memory that the documents of one slice take, by estimate.
+   pub max_segment_bytes: usize,
    pub rebuild_mode: RebuildMode,
    pub rebuild_budget_millis: i64,
    pub host: &'a dyn BuilderHost,
@@ -260,6 +281,10 @@ pub struct BuildRecord {
    /// Why the build stopped, for outcomes other than `committed`.
    #[serde(skip_serializing_if = "Option::is_none")]
    pub reason: Option<String>,
+
+   /// For `claimHeld`, how long the lease of the other builder's claim still lasts.
+   #[serde(skip_serializing_if = "Option::is_none")]
+   pub retry_after_ms: Option<i64>,
 }
 
 impl BuildRecord {
@@ -279,6 +304,7 @@ impl BuildRecord {
          phases_ms: IndexMap::new(),
          dropped_survivors: Vec::new(),
          reason: None,
+         retry_after_ms: None,
       }
    }
 
@@ -287,6 +313,18 @@ impl BuildRecord {
       self.reason = Some(reason.into());
       self
    }
+}
+
+/// How a run of a rebuild task on a worker ended.
+#[derive(Debug)]
+pub enum TaskRun {
+   Done,
+
+   /// The worker failed or died, and does nothing more. The task can be tried again.
+   Failed,
+
+   /// The task did not start, or the worker can still be at it.
+   Unknown(QuarryError),
 }
 
 /// What the host running a builder can do (docs/builder.md#the-builder-loop, step 4).
@@ -309,11 +347,40 @@ pub trait BuilderHost: Send + Sync {
       None
    }
 
-   /// Run rebuild tasks at the same time, each through `Engine::run_rebuild_task` on any
-   /// worker. `None` when the host has no such hook, so the builder runs them itself.
-   async fn run_rebuild_tasks(&self, tasks: &[RebuildTask]) -> Option<Result<()>> {
-      let _ = tasks;
-      None
+   /// Whether a build can wait here for another builder's delta to end, which can take
+   /// `maxDeltaSeconds` and 5 minutes. Otherwise it stops with `claimHeld`.
+   fn can_wait(&self) -> bool {
+      true
+   }
+
+   /// How many rebuild tasks the host's workers can run at once, or 0 when it has none, so
+   /// the builder runs the tasks itself.
+   fn count_task_workers(&self) -> usize {
+      0
+   }
+
+   /// Run one rebuild task through `Engine::run_rebuild_task` on a worker.
+   async fn run_rebuild_task(&self, task: &RebuildTask) -> TaskRun {
+      TaskRun::Unknown(QuarryError::Other(format!("this host has no worker for the {} stage", task.stage.as_str())))
+   }
+
+   /// Fails when the time that the host has left is too short to start a task of this stage.
+   /// The builder then starts no more, waits for those that run, and stops with this error.
+   fn check_task_time(&self, stage: RebuildStage) -> Result<()> {
+      let _ = stage;
+      Ok(())
+   }
+
+   /// Called after each epoch that a build commits. An error stops the build here, when the
+   /// time that the host has left is too short for one more.
+   fn check_epoch_time(&self) -> Result<()> {
+      Ok(())
+   }
+
+   /// Called when every task of a stage has run. An error stops the builder here.
+   fn finish_stage(&self, stage: RebuildStage) -> Result<()> {
+      let _ = stage;
+      Ok(())
    }
 
    /// Wait between polls while waiting out a delta's claim. Tests replace it to move a
@@ -409,6 +476,16 @@ impl PendingCommit {
 
    fn reject(&self, reason: impl Into<String>) -> Rejection {
       Rejection::new(&self.name, &self.key, reason)
+   }
+
+   /// Reject a transaction that began in a second before that of the last delete of the
+   /// index. Otherwise it would bring content of the deleted index into one that a replace
+   /// created since.
+   fn get_deletion_rejection(&self, snapshot: Option<&EpochSnapshot>) -> Option<Rejection> {
+      let deleted_at = snapshot?.state.deleted_at?;
+      let began_at = get_name_seconds(&self.transaction.as_ref().ok()?.record.begin)?;
+
+      (began_at < deleted_at / 1000).then(|| self.reject(REASON_DELETED))
    }
 }
 
@@ -569,9 +646,16 @@ pub struct BuilderOptions {
    pub random: Option<Arc<dyn RandomSource>>,
    pub host: Option<Arc<dyn BuilderHost>>,
 
+   /// Whether `durable` and `serving` are one store, so that no object needs a copy.
+   pub has_one_tier: bool,
+
    /// The most units (documents plus children) one segment of a rebuild, merge, or
    /// transaction over the caps holds, which bounds the builder's memory.
    pub max_segment_units: Option<usize>,
+
+   /// The most memory that the documents of one such segment take, by estimate. The document
+   /// that reaches it is the last one of its segment, so a segment can be larger by one.
+   pub max_segment_bytes: Option<usize>,
 
    /// How a rebuild runs (docs/builder.md#rebuild-modes); default `single`.
    pub rebuild_mode: Option<RebuildMode>,
@@ -592,7 +676,9 @@ impl BuilderOptions {
          clock: None,
          random: None,
          host: None,
+         has_one_tier: false,
          max_segment_units: None,
+         max_segment_bytes: None,
          rebuild_mode: None,
          rebuild_budget_millis: None,
          builder_id: None,
@@ -662,7 +748,9 @@ pub struct Builder {
    random: Arc<dyn RandomSource>,
    host: Arc<dyn BuilderHost>,
    builder_id: String,
+   has_one_tier: bool,
    max_segment_units: usize,
+   max_segment_bytes: usize,
    rebuild_mode: RebuildMode,
    rebuild_budget_millis: i64,
 }
@@ -680,11 +768,13 @@ impl Builder {
       Builder {
          durable: options.durable,
          serving: options.serving,
+         has_one_tier: options.has_one_tier,
          clock: options.clock.unwrap_or_else(|| Arc::new(SystemClock)),
          random,
          host: options.host.unwrap_or_else(|| Arc::new(UnlimitedHost)),
          builder_id,
          max_segment_units: options.max_segment_units.unwrap_or(DEFAULT_MAX_SEGMENT_UNITS),
+         max_segment_bytes: options.max_segment_bytes.unwrap_or(DEFAULT_MAX_SEGMENT_BYTES),
          rebuild_mode: options.rebuild_mode.unwrap_or_default(),
          rebuild_budget_millis: options.rebuild_budget_millis.unwrap_or(DEFAULT_REBUILD_BUDGET_MILLIS),
       }
@@ -698,8 +788,9 @@ impl Builder {
       &self.durable
    }
 
-   pub(crate) fn get_serving(&self) -> &Arc<dyn BlobStore> {
-      &self.serving
+   /// Where each served object is copied, or `None` when the tiers are one store.
+   pub(crate) fn get_copy_tier(&self) -> Option<&dyn BlobStore> {
+      (!self.has_one_tier).then(|| self.serving.as_ref())
    }
 
    pub(crate) fn get_clock(&self) -> &Arc<dyn Clock> {
@@ -723,9 +814,16 @@ impl Builder {
    /// Run the builder loop for one index until nothing is due; one record per epoch
    /// committed or attempted.
    pub async fn build(&self, index_id: &str) -> Result<Vec<BuildRecord>> {
-      assert_valid_index_id(index_id)?;
-
       let mut records = Vec::new();
+
+      self.build_into(index_id, &mut records).await?;
+      Ok(records)
+   }
+
+   /// As [`Builder::build`], but a build that stops with an error leaves the records of the
+   /// epochs that it committed before.
+   pub async fn build_into(&self, index_id: &str, records: &mut Vec<BuildRecord>) -> Result<()> {
+      assert_valid_index_id(index_id)?;
 
       loop {
          let started = self.clock.now();
@@ -740,13 +838,15 @@ impl Builder {
          records.push(*record);
 
          if !is_committed {
-            return Ok(records);
+            return Ok(());
          }
+
+         self.host.check_epoch_time()?;
       }
    }
 
    /// Run one stored rebuild or merge task; the entry point for the workers a host's
-   /// `run_rebuild_tasks` fans out to.
+   /// `run_rebuild_task` gives a task to.
    pub async fn run_rebuild_task(&self, task: RebuildTask) -> Result<()> {
       assert_valid_index_id(&task.index_id)?;
 
@@ -807,6 +907,7 @@ impl Builder {
          index_id,
          durable: &self.durable,
          serving: &self.serving,
+         copy_tier: self.get_copy_tier(),
          clock: &self.clock,
          random: &self.random,
          snapshot,
@@ -814,6 +915,7 @@ impl Builder {
          settings,
          schema,
          max_segment_units: self.max_segment_units,
+         max_segment_bytes: self.max_segment_bytes,
          rebuild_mode: self.rebuild_mode,
          rebuild_budget_millis: self.rebuild_budget_millis,
          host: self.host.as_ref(),
@@ -859,6 +961,24 @@ impl Builder {
       }
 
       Ok(())
+   }
+
+   fn is_waiting_for_delta(&self, work: &Work, held: &ListedClaim) -> bool {
+      work.is_merge_class() && self.host.can_merge() && self.host.can_wait() && held.body.kind == ClaimKind::Delta
+   }
+
+   /// Whether a build of the index would find work now: transactions that are pending, or a
+   /// merge that is due. It claims and writes nothing.
+   pub async fn has_work(&self, index_id: &str) -> Result<bool> {
+      assert_valid_index_id(index_id)?;
+
+      let snapshot = read_newest_epoch(self.durable.as_ref(), index_id).await?;
+
+      if snapshot.as_ref().is_some_and(|snapshot| get_merge_report(snapshot).triggered) {
+         return Ok(true);
+      }
+
+      Ok(!list_pending(self.durable.as_ref(), index_id, snapshot.as_ref()).await?.is_empty())
    }
 
    /// Wait for another builder's delta at this epoch: poll the log and the claims until
@@ -926,7 +1046,13 @@ impl Builder {
          Some(replace) if replace.is_replace() => Work::Rebuild { replace: replace.clone(), rejection },
          _ if is_merge_job_in_progress => Work::Merge,
          _ if is_merge_due && !is_merge_suspended && !is_job_in_progress && self.host.can_merge() => Work::Merge,
-         Some(large) if snapshot.is_some() && large.is_over_caps(&settings) => Work::Large { transaction: large.clone(), rejection: None },
+         // Always alone, also without an index: a batch stops before it, and would be empty.
+         Some(large) if large.is_over_caps(&settings) => {
+            let is_live = snapshot.as_ref().is_some_and(EpochSnapshot::is_live);
+            let rejection = large.get_deletion_rejection(snapshot.as_ref());
+
+            Work::Large { transaction: large.clone(), rejection: rejection.or_else(|| (!is_live).then(|| large.reject(REASON_NO_INDEX))) }
+         }
          Some(_) => Work::Delta { limit: None, first: None, reject_first: false },
          None if !future_dated.is_empty() => Work::Delta { limit: None, first: None, reject_first: false },
          None => {
@@ -1004,11 +1130,17 @@ impl Builder {
       let claim_context = self.get_claim_context(&settings);
       let held = match claim_listed(&claim_context, index_id, epoch, &claims, work.get_claim_target()).await? {
          ClaimOutcome::Claimed(held) => held,
-         ClaimOutcome::Held(other) if work.is_merge_class() && self.host.can_merge() && other.body.kind == ClaimKind::Delta => {
+         ClaimOutcome::Held(other) if self.is_waiting_for_delta(&work, &other) => {
             self.wait_for_delta(index_id, epoch, &other, &settings).await?;
             return Ok(Step::Again);
          }
-         ClaimOutcome::Held(_) => return Ok(Step::Record(record(BuildOutcome::ClaimHeld))),
+         ClaimOutcome::Held(other) => {
+            let mut held = record(BuildOutcome::ClaimHeld);
+            let until = other.last_modified + other.body.get_lease_millis(&settings);
+
+            held.retry_after_ms = Some((until - self.clock.now()).max(0));
+            return Ok(Step::Record(held));
+         }
          ClaimOutcome::Lost => {
             let mut lost = record(BuildOutcome::ClaimHeld);
 
@@ -1048,8 +1180,8 @@ impl Builder {
       Ok(Step::Record(Box::new(committed)))
    }
 
-   /// Reject a replace first in line when a rollback passed it, or when its rebuild claims
-   /// failed `mergeFailureLimit` times.
+   /// Reject a replace first in line when it began before a delete, when a rollback passed it,
+   /// or when its rebuild claims failed `mergeFailureLimit` times.
    async fn get_replace_rejection(
       &self,
       replace: &PendingCommit,
@@ -1057,6 +1189,10 @@ impl Builder {
       failed: &FailedClaims<'_>,
       limit: f64,
    ) -> Result<Option<Rejection>> {
+      if let Some(rejection) = replace.get_deletion_rejection(snapshot) {
+         return Ok(Some(rejection));
+      }
+
       let is_rolled_back = snapshot.is_some_and(|snapshot| replace.name.as_str() <= snapshot.state.get_rebuild_floor());
       let is_named = |claim: &ListedClaim| claim.body.kind == ClaimKind::Rebuild && claim.body.rebuild.as_deref() == Some(&replace.name);
 
@@ -1154,9 +1290,12 @@ impl Builder {
             changes.transactions = batch.len() as u64;
             handled.handled.extend(batch.iter().map(|commit| commit.name.clone()));
 
-            let Some((snapshot, parent)) = snapshot.zip(parent) else {
-               rejections.extend(batch.iter().map(|commit| commit.reject(REASON_NO_INDEX)));
-               return Ok(Built::Content(Box::new(self.assemble_rejections(None, rejections, handled, changes)?)));
+            let Some((snapshot, parent)) = snapshot.zip(parent).filter(|(snapshot, _)| snapshot.is_live()) else {
+               let reject =
+                  |commit: &&PendingCommit| commit.get_deletion_rejection(snapshot).unwrap_or_else(|| commit.reject(REASON_NO_INDEX));
+
+               rejections.extend(batch.iter().map(reject));
+               return Ok(Built::Content(Box::new(self.assemble_rejections(snapshot, rejections, handled, changes)?)));
             };
 
             if *reject_first {
@@ -1167,9 +1306,10 @@ impl Builder {
             let mut transactions = Vec::with_capacity(batch.len());
 
             for commit in &batch {
-               match &commit.transaction {
-                  Ok(transaction) => transactions.push(transaction.clone()),
-                  Err(rejection) => rejections.push(rejection.clone()),
+               match (&commit.transaction, commit.get_deletion_rejection(Some(snapshot))) {
+                  (Err(rejection), _) => rejections.push(rejection.clone()),
+                  (_, Some(rejection)) => rejections.push(rejection),
+                  (Ok(transaction), None) => transactions.push(transaction.clone()),
                }
             }
 
@@ -1462,8 +1602,12 @@ impl Builder {
       let state_key = match (&content.state, snapshot) {
          (Some(state), _) => {
             let key = format!("state/{}.json", generate_ksuid(self.clock.as_ref(), self.random.as_ref())?);
+            let keep_millis = (content.settings.change_retention_days * DAY_MILLIS) as i64;
+            let listed = snapshot.map_or(Some(RejectionList { from: 1, list: Vec::new() }), |snapshot| snapshot.state.rejections.clone());
+            let rejections = RejectionList::advance(listed.as_ref(), epoch, &content.rejections, self.clock.now(), keep_millis);
+            let state = StateObject { rejections: Some(rejections), ..state.clone() };
 
-            files.insert(key.clone(), Bytes::from(serialize_state(state)));
+            files.insert(key.clone(), Bytes::from(serialize_state(&state)));
             key
          }
          (None, Some(snapshot)) => snapshot.manifest.state.clone(),
@@ -1512,6 +1656,9 @@ impl Builder {
          tombstones: Some(tombstones).filter(|tombstones| !tombstones.is_empty()),
          objects: IndexMap::new(),
          shared_dictionary,
+
+         // Only a replace ends a deletion. An epoch that rejects other transactions does not.
+         deleted_at: snapshot.and_then(|snapshot| snapshot.manifest.deleted_at).filter(|_| content.kind != EpochKind::Rebuild),
       };
 
       // The one list of the epoch's objects outside its segments: what the mirror copies
@@ -1544,7 +1691,9 @@ impl Builder {
          }
       }
 
-      for key in &mirror {
+      let copies = self.get_copy_tier().into_iter().flat_map(|serving| mirror.iter().map(move |key| (serving, key)));
+
+      for (serving, key) in copies {
          if self.clock.now() > deadline {
             return Ok(record.with_outcome(BuildOutcome::AbandonedTimeout, "the build limit passed while mirroring"));
          }
@@ -1556,9 +1705,9 @@ impl Builder {
          };
          let checksum = crc64nvme_base64(&bytes);
          let length = bytes.len() as u64;
-         let is_created = create_with_confirmation(self.serving.as_ref(), &full_key, bytes).await? == PutResult::Created;
+         let is_created = create_with_confirmation(serving, &full_key, bytes).await? == PutResult::Created;
          let copy = match is_created {
-            true => self.serving.head(&full_key).await?,
+            true => serving.head(&full_key).await?,
             false => None,
          };
 
@@ -1647,10 +1796,11 @@ fn get_epoch_segments(snapshot: Option<&EpochSnapshot>, content: &DeltaContent) 
 mod tests {
    use super::*;
    use crate::build::claims::{create_claim, get_claims_prefix, ClaimContext};
+   use crate::build::task_attempts::{create_marker, RETRY_PAUSE_MILLIS};
    use crate::formats::permissions::Audience;
    use crate::ids::ksuid::Ksuid;
    use crate::producer::format::{Document, FieldValue};
-   use crate::producer::producer::{Producer, Status};
+   use crate::producer::producer::{IndexState, IndexStatus, PendingTransactions, Producer, Status};
    use crate::testing::counting_blob_store::{CountingBlobStore, StoreOperation};
    use crate::testing::fixed_clock::FixedClock;
    use crate::testing::memory_blob_store::MemoryBlobStore;
@@ -1867,6 +2017,124 @@ mod tests {
    }
 
    #[tokio::test]
+   async fn the_index_status_tells_how_far_and_what_was_rejected() {
+      let harness = Harness::new();
+      let status = |after: Option<u64>| {
+         let producer = harness.producer.clone();
+
+         async move { producer.index_status("news", after).await.unwrap() }
+      };
+      let write_broken = || async {
+         let broken = harness.write(&[("b", "c-1")], &[]).await;
+         let record =
+            parse_commit_record(&harness.durable.get(&format!("changes/news/commits/{broken}.json"), None).await.unwrap()).unwrap();
+
+         harness.durable.delete(&format!("changes/news/parts/{}/00001.jsonl", record.begin)).await.unwrap();
+         harness.clock.advance(1_000);
+         broken.to_string()
+      };
+      let missing = status(None).await;
+
+      assert_eq!((missing.state, missing.epoch, missing.pending.transactions), (IndexState::Missing, None, 0));
+
+      let replace = harness.replace().await.to_string();
+      let waiting = status(None).await;
+
+      assert_eq!((waiting.state, waiting.pending.oldest.as_ref()), (IndexState::Missing, Some(&replace)));
+      harness.build("build-a").await;
+      harness.clock.advance(1_000);
+
+      let first = write_broken().await;
+      let behind = status(None).await;
+
+      assert_eq!((behind.epoch, behind.applied_through.as_ref(), behind.pending.transactions), (Some(1), Some(&replace), 1));
+      harness.build("build-a").await;
+
+      let second = write_broken().await;
+
+      harness.build("build-a").await;
+
+      let all = status(None).await;
+      let listed = |status: &IndexStatus| status.rejected.iter().map(|one| (one.commit.clone(), one.epoch)).collect::<Vec<_>>();
+
+      assert_eq!((all.state, all.epoch, all.applied_through.as_ref()), (IndexState::Live, Some(3), Some(&second)));
+      assert_eq!(listed(&all), [(first.clone(), 2), (second.clone(), 3)]);
+      assert_eq!((all.rejected[0].reason.as_str(), all.is_rejected_complete), ("part is missing", true));
+      assert_eq!(listed(&status(Some(2)).await), [(second.clone(), 3)]);
+      assert_eq!(listed(&status(Some(3)).await), []);
+
+      // A merge keeps the list, and so does an epoch that rejects nothing.
+      harness.write(&[("c", "c-1")], &[]).await;
+      harness.build("build-a").await;
+      assert_eq!(listed(&status(Some(2)).await), [(second, 3)]);
+   }
+
+   #[tokio::test]
+   async fn a_late_commit_record_holds_back_how_far_transactions_are_applied() {
+      let harness = Harness::new();
+
+      harness.replace().await;
+      harness.build("build-a").await;
+
+      // A producer names its commit record, and stalls while another commits after it.
+      harness.clock.advance(1_000);
+
+      let late = harness.write(&[("b", "c-1")], &[]).await.to_string();
+      let key = format!("changes/news/commits/{late}.json");
+      let record = harness.durable.get(&key, None).await.unwrap();
+
+      harness.durable.delete(&key).await.unwrap();
+      harness.clock.advance(2_000);
+
+      let next = harness.write(&[("c", "c-1")], &[]).await.to_string();
+
+      harness.build("build-a").await;
+      assert_eq!(harness.producer.index_status("news", None).await.unwrap().applied_through, Some(next.clone()));
+
+      create_with_confirmation(harness.durable.as_ref(), &key, record).await.unwrap();
+
+      let status = harness.producer.index_status("news", None).await.unwrap();
+
+      assert!(status.applied_through.as_ref().unwrap() < &late, "{status:?}");
+      assert_eq!(status.pending, PendingTransactions { transactions: 1, oldest: Some(late) });
+      harness.build("build-a").await;
+      assert_eq!(harness.producer.index_status("news", None).await.unwrap().applied_through, Some(next));
+   }
+
+   #[tokio::test]
+   async fn the_rejections_of_a_builder_that_lists_none_are_not_called_complete() {
+      let harness = Harness::new();
+
+      harness.replace().await;
+      harness.build("build-a").await;
+      harness.clock.advance(1_000);
+
+      // An epoch of a builder that does not know the list drops it.
+      let newest = harness.newest().await;
+      let state = StateObject { rejections: None, ..newest.state.clone() };
+      let mut manifest = newest.raw.clone();
+
+      manifest.insert("epoch".into(), json!(2));
+      manifest.insert("parentEpoch".into(), json!(1));
+      manifest.insert("state".into(), json!("state/old.json"));
+
+      for (key, body) in [("state/old.json", serialize_state(&state)), (&get_log_key(2), serde_json::to_vec(&manifest).unwrap())] {
+         create_with_confirmation(harness.durable.as_ref(), &format!("indexes/news/{key}"), Bytes::from(body)).await.unwrap();
+      }
+
+      let is_complete = |after: u64| {
+         let producer = harness.producer.clone();
+
+         async move { producer.index_status("news", Some(after)).await.unwrap().is_rejected_complete }
+      };
+
+      assert_eq!((is_complete(1).await, is_complete(2).await), (false, true));
+      harness.write(&[("b", "c-1")], &[]).await;
+      harness.build("build-a").await;
+      assert_eq!((is_complete(1).await, is_complete(2).await), (false, true), "the new list starts at epoch 3");
+   }
+
+   #[tokio::test]
    async fn rejects_a_replace_whose_upserts_are_all_stale() {
       let harness = Harness::new();
       let replace_at = |replace_version: u64, version: u64| {
@@ -2022,9 +2290,10 @@ mod tests {
          false
       }
 
-      async fn run_rebuild_tasks(&self, _tasks: &[RebuildTask]) -> Option<Result<()>> {
+      // The builder asks once for each stage.
+      fn count_task_workers(&self) -> usize {
          self.stages.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-         None
+         0
       }
    }
 
@@ -2229,23 +2498,25 @@ mod tests {
          false
       }
 
-      async fn run_rebuild_tasks(&self, tasks: &[RebuildTask]) -> Option<Result<()>> {
-         let runs = tasks.iter().map(|task| {
-            let (worker, task) = (self.worker.clone(), task.clone());
+      fn count_task_workers(&self) -> usize {
+         100
+      }
 
-            // Each task runs on a thread of its own, as each runs in its own invocation.
-            tokio::task::spawn_blocking(move || {
-               let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+      async fn run_rebuild_task(&self, task: &RebuildTask) -> TaskRun {
+         let (worker, task) = (self.worker.clone(), task.clone());
 
-               runtime.block_on(worker.run_rebuild_task(task))
-            })
+         // Each task runs on a thread of its own, as each runs in its own invocation.
+         let run = tokio::task::spawn_blocking(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+
+            runtime.block_on(worker.run_rebuild_task(task))
          });
-         let results = futures::future::join_all(runs).await;
+         let result = run.await.expect("a task thread panicked");
          let listed = list_all(self.worker.get_durable().as_ref(), "indexes/news/rebuilds/", None, None).await;
          let markers = listed.into_iter().flat_map(|listing| listing.entries).map(|entry| entry.key);
 
          self.markers.lock().unwrap().extend(markers.filter(|key| key.contains("/attempts/")));
-         Some(results.into_iter().map(|result| result.expect("a task thread panicked")).collect::<Result<Vec<()>>>().map(|_| ()))
+         result.map_or_else(TaskRun::Unknown, |()| TaskRun::Done)
       }
 
       async fn sleep_millis(&self, _millis: i64) {
@@ -2274,9 +2545,241 @@ mod tests {
          false
       }
 
-      async fn run_rebuild_tasks(&self, _tasks: &[RebuildTask]) -> Option<Result<()>> {
-         Some(Err(QuarryError::Other("the task ran out of memory".to_string())))
+      fn count_task_workers(&self) -> usize {
+         1
       }
+
+      async fn run_rebuild_task(&self, _task: &RebuildTask) -> TaskRun {
+         TaskRun::Failed
+      }
+   }
+
+   /// Workers that die: the first runs of chosen tasks mark their attempt, or do not get
+   /// that far, and end with no output.
+   struct DyingHost {
+      inner: FanOutHost,
+      workers: usize,
+
+      /// By the stage and the index of a task, how many of its runs die.
+      deaths: std::sync::Mutex<std::collections::HashMap<(RebuildStage, usize), u32>>,
+      marks_first: bool,
+      folder: String,
+      running: std::sync::atomic::AtomicUsize,
+      most_running: std::sync::atomic::AtomicUsize,
+      runs: std::sync::Mutex<Vec<(RebuildStage, usize)>>,
+   }
+
+   impl DyingHost {
+      fn new(harness: &Harness, folder: String, workers: usize, deaths: &[(RebuildStage, usize, u32)], marks_first: bool) -> DyingHost {
+         DyingHost {
+            inner: FanOutHost { worker: Arc::new(harness.builder("build-task", Arc::new(UnlimitedHost))), markers: Markers::default() },
+            workers,
+            deaths: std::sync::Mutex::new(deaths.iter().map(|(stage, index, count)| ((*stage, *index), *count)).collect()),
+            marks_first,
+            folder,
+            running: Default::default(),
+            most_running: Default::default(),
+            runs: Default::default(),
+         }
+      }
+
+      fn count_runs(&self, stage: RebuildStage, index: usize) -> usize {
+         self.runs.lock().unwrap().iter().filter(|run| **run == (stage, index)).count()
+      }
+   }
+
+   #[async_trait]
+   impl BuilderHost for DyingHost {
+      fn can_merge(&self) -> bool {
+         true
+      }
+
+      fn can_merge_in_process(&self) -> bool {
+         false
+      }
+
+      fn count_task_workers(&self) -> usize {
+         self.workers
+      }
+
+      async fn run_rebuild_task(&self, task: &RebuildTask) -> TaskRun {
+         use std::sync::atomic::Ordering::SeqCst;
+
+         let key = (task.stage, task.index);
+         let is_dying = self.deaths.lock().unwrap().get_mut(&key).is_some_and(|left| {
+            let is_dying = *left > 0;
+
+            *left = left.saturating_sub(1);
+            is_dying
+         });
+
+         self.runs.lock().unwrap().push(key);
+         self.most_running.fetch_max(self.running.fetch_add(1, SeqCst) + 1, SeqCst);
+
+         let run = match is_dying {
+            true => {
+               if self.marks_first {
+                  let store = self.inner.worker.get_durable().as_ref();
+                  let name = format!("{}-n-{:06}", task.stage.as_str(), task.index);
+                  let attempt = self.count_runs(task.stage, task.index) as u32 - 1;
+
+                  assert!(create_marker(store, &self.folder, &name, attempt, 0, task.runner.as_deref()).await.unwrap());
+               }
+               TaskRun::Failed
+            }
+            false => self.inner.run_rebuild_task(task).await,
+         };
+
+         self.running.fetch_sub(1, SeqCst);
+         run
+      }
+   }
+
+   /// An index with a merge due over four segments, which is four statistics tasks.
+   async fn make_wide_merge() -> (Harness, String) {
+      let harness = Harness::new();
+
+      harness.replace().await;
+      harness.build("build-a").await;
+
+      for name in ["b", "c", "d"] {
+         harness.clock.advance(1_000);
+         harness.write(&[(name, "c-1")], &[]).await;
+         harness.builder("build-f", Arc::new(FunctionHost::default())).build("news").await.unwrap();
+      }
+
+      assert_eq!(harness.newest().await.manifest.segments.len(), 4);
+      (harness, "indexes/news/rebuilds/merge/000000000004/".to_string())
+   }
+
+   /// Load documents of these many tokens each, and build them in slices of at most
+   /// `max_bytes`. Returns the documents of each base segment.
+   async fn build_sized(sizes: &[usize], max_bytes: usize, mode: RebuildMode, is_old_output: bool) -> (Harness, Vec<u32>) {
+      let harness = Harness::new();
+      let schema = parse_index_schema(schema_json()).unwrap();
+      let mut replace = harness.producer.begin_replace("news", Some(schema), None).await.unwrap();
+
+      for (index, size) in sizes.iter().enumerate() {
+         let mut document = document(&format!("d{index:02}"), "c-1");
+         let tokens = [("exact".to_string(), vec!["harbor".into(); *size])].into();
+
+         document.fields.insert("title".to_string(), FieldValue::Tokens(tokens));
+         replace.upsert(&document, None).unwrap();
+      }
+
+      let commit = replace.commit().await.unwrap();
+      let build = |budget: i64| {
+         Builder::new(BuilderOptions {
+            clock: Some(harness.clock.clone()),
+            max_segment_units: Some(6),
+            max_segment_bytes: Some(max_bytes),
+            rebuild_mode: Some(mode),
+            rebuild_budget_millis: Some(budget),
+            ..BuilderOptions::new(harness.durable.clone(), harness.serving.clone())
+         })
+      };
+
+      if is_old_output {
+         // The scan of a version that did not know the sizes.
+         build(0).build("news").await.unwrap();
+
+         let folder = format!("{}{:012}/", get_job_folder("news", commit.as_str()), 0);
+         let key = format!("{folder}scan/000000.json");
+         let mut scan: Value = serde_json::from_slice(&harness.durable.get(&key, None).await.unwrap()).unwrap();
+
+         assert!(scan.as_object_mut().unwrap().remove("bytes").is_some());
+         harness.durable.delete(&key).await.unwrap();
+         harness.durable.delete(&format!("{folder}plan.json")).await.unwrap();
+         create_with_confirmation(harness.durable.as_ref(), &key, Bytes::from(scan.to_string())).await.unwrap();
+      }
+
+      build(i64::MAX).build("news").await.unwrap();
+
+      let counts = harness.newest().await.manifest.segments.iter().map(|segment| segment.doc_count).collect();
+
+      (harness, counts)
+   }
+
+   #[tokio::test]
+   async fn a_slice_ends_at_its_units_or_at_its_memory() {
+      // Each long document takes about 64 KB: 2,000 positions of 24 bytes, and a block for
+      // each token.
+      let sizes = [2000, 2000, 2000, 1, 1, 1, 1, 1, 1, 1, 20_000, 1];
+      let limit = 120_000;
+
+      for mode in [RebuildMode::Single, RebuildMode::Serial, RebuildMode::Parallel] {
+         // Two long ones fill a slice. The third and five short ones reach 6 units. A
+         // document larger than the limit ends its slice, and the next has the rest.
+         assert_eq!(build_sized(&sizes, limit, mode, false).await.1, [2, 6, 3, 1], "{mode:?}");
+      }
+
+      assert_eq!(build_sized(&sizes, usize::MAX, RebuildMode::Serial, false).await.1, [6, 6], "no limit of memory");
+      assert_eq!(build_sized(&sizes, limit, RebuildMode::Serial, true).await.1, [6, 6], "a job of an older version ends as it began");
+   }
+
+   #[tokio::test]
+   async fn a_merge_cuts_by_memory_too() {
+      let (harness, counts) = build_sized(&[2000; 6], usize::MAX, RebuildMode::Single, false).await;
+
+      assert_eq!(counts, [6]);
+      harness.clock.advance(1_000);
+      harness.write(&[("new", "c-1")], &[]).await;
+      harness.builder("build-f", Arc::new(FunctionHost::default())).build("news").await.unwrap();
+      harness.clock.advance(1_000);
+
+      let mut settings = harness.producer.begin("news").await.unwrap();
+
+      settings.set_settings(&[("mergeDeltaBytesRatio".to_string(), 0.05)].into_iter().collect()).unwrap();
+      settings.commit().await.unwrap();
+
+      let builder = Builder::new(BuilderOptions {
+         clock: Some(harness.clock.clone()),
+         max_segment_bytes: Some(120_000),
+         ..BuilderOptions::new(harness.durable.clone(), harness.serving.clone())
+      });
+      let records = builder.build("news").await.unwrap();
+      let newest = harness.newest().await;
+
+      assert!(records.iter().any(|record| record.kind == Some(EpochKind::Merge)), "{records:?}");
+      assert_eq!(newest.manifest.segments.iter().map(|segment| segment.doc_count).collect::<Vec<_>>(), [2, 2, 2, 1]);
+   }
+
+   #[tokio::test]
+   async fn a_worker_that_dies_is_tried_again_at_once_and_stops_no_other_task() {
+      for marks_first in [true, false] {
+         let (harness, folder) = make_wide_merge().await;
+         let host = Arc::new(DyingHost::new(&harness, folder, 2, &[(RebuildStage::Statistics, 1, 1)], marks_first));
+         let records = harness.builder("build-m", host.clone()).build("news").await.unwrap();
+
+         // The clock never moved, so no lease ended.
+         assert_eq!(records[0].kind, Some(EpochKind::Merge), "{records:?}");
+         assert_eq!(records[0].outcome, BuildOutcome::Committed);
+         assert_eq!((0..4).map(|index| host.count_runs(RebuildStage::Statistics, index)).collect::<Vec<_>>(), [1, 2, 1, 1]);
+         assert_eq!(host.most_running.load(std::sync::atomic::Ordering::SeqCst), 2);
+      }
+   }
+
+   #[tokio::test]
+   async fn a_task_whose_workers_keep_dying_still_meets_the_failure_limit() {
+      let (harness, folder) = make_wide_merge().await;
+      let host = Arc::new(DyingHost::new(&harness, folder.clone(), 2, &[(RebuildStage::Statistics, 1, 9)], true));
+      let builder = harness.builder("build-m", host.clone());
+
+      // Two quick attempts, and then the third one waits. Every other task is done.
+      assert_eq!(outcomes(&builder.build("news").await.unwrap()), vec![(BuildOutcome::InProgress, Some(EpochKind::Merge))]);
+      assert_eq!((0..4).map(|index| host.count_runs(RebuildStage::Statistics, index)).collect::<Vec<_>>(), [1, 2, 1, 1]);
+      assert_eq!(outcomes(&builder.build("news").await.unwrap()), vec![(BuildOutcome::InProgress, Some(EpochKind::Merge))]);
+      assert_eq!(host.count_runs(RebuildStage::Statistics, 1), 2);
+
+      // The third failure is the limit, and suspends merges.
+      harness.clock.advance(RETRY_PAUSE_MILLIS);
+
+      let records = builder.build("news").await.unwrap();
+
+      assert_eq!(host.count_runs(RebuildStage::Statistics, 1), 3);
+      assert_eq!(outcomes(&records), vec![(BuildOutcome::NothingPending, None)]);
+      assert!(records[0].merge.triggered);
+      assert_eq!(harness.newest().await.epoch, 4);
    }
 
    #[tokio::test]
@@ -2445,7 +2948,11 @@ mod tests {
          false
       }
 
-      async fn run_rebuild_tasks(&self, tasks: &[RebuildTask]) -> Option<Result<()>> {
+      fn count_task_workers(&self) -> usize {
+         self.inner.count_task_workers()
+      }
+
+      async fn run_rebuild_task(&self, task: &RebuildTask) -> TaskRun {
          let rollback = self.rollback.clone();
 
          if !self.is_done.swap(true, std::sync::atomic::Ordering::SeqCst) {
@@ -2458,7 +2965,7 @@ mod tests {
             assert_eq!(rolled.await.unwrap().unwrap().outcome, BuildOutcome::Committed);
          }
 
-         self.inner.run_rebuild_tasks(tasks).await
+         self.inner.run_rebuild_task(task).await
       }
    }
 

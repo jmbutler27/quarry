@@ -1,6 +1,6 @@
-// Builds the binding for this machine, and with `--linux` what a Lambda function needs:
-// the binding for Linux x64 and the Lambda hosts' `bootstrap`. It copies each into the
-// package under the name the package ships it by.
+// Builds the binding for this machine, and with `--linux` what a deployment needs: the
+// binding and the Lambda hosts' `bootstrap` for Linux x64 and arm64, and the search server
+// for Linux arm64. It copies each into the package under the name the package ships it by.
 import { chmodSync, copyFileSync, mkdirSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
 import { homedir } from 'node:os';
@@ -13,15 +13,24 @@ const PACKAGE = join(dirname(fileURLToPath(import.meta.url)), '..'),
       TARGET = resolve(PACKAGE, process.env.CARGO_TARGET_DIR ?? '../../target'),
       HOST = `${process.platform}-${process.arch}`,
       LINUX_HOST = 'linux-x64',
-      LINUX_TARGET = 'x86_64-unknown-linux-gnu',
-      LINUX_BINDING = 'quarry-node.linux-x64-gnu.node',
-      BOOTSTRAP = 'lambda/bootstrap',
+      X64_TARGET = 'x86_64-unknown-linux-gnu',
+      ARM64_TARGET = 'aarch64-unknown-linux-gnu',
+      // Old enough for every Lambda runtime this package supports, and for the server on
+      // Amazon Linux 2023, which has 2.34.
+      GLIBC = '2.28',
+      X64_BINDING = 'quarry-node.linux-x64-gnu.node',
+      ARM64_BINDING = 'quarry-node.linux-arm64-gnu.node',
+      X64_BOOTSTRAP = 'lambda/bootstrap',
+      // Lambda starts a file with the name `bootstrap`, so only the folder can differ.
+      ARM64_BOOTSTRAP = 'lambda/arm64/bootstrap',
+      SERVER = 'server/quarry-server',
       EXECUTABLE = 0o755;
 
 // The library each host builds, and the name index.js loads it by.
 const HOST_BUILDS = {
    'darwin-arm64': [ 'release/libquarry_node.dylib', 'quarry-node.darwin-arm64.node' ],
-   [LINUX_HOST]: [ 'release/libquarry_node.so', LINUX_BINDING ],
+   [LINUX_HOST]: [ 'release/libquarry_node.so', X64_BINDING ],
+   'linux-arm64': [ 'release/libquarry_node.so', ARM64_BINDING ],
 };
 
 // The panic messages of a dependency hold the paths of its source files. Without these,
@@ -30,9 +39,9 @@ const CARGO_HOME = process.env.CARGO_HOME ?? join(homedir(), '.cargo'),
       RUSTUP_HOME = process.env.RUSTUP_HOME ?? join(homedir(), '.rustup'),
       REMAPS = `--remap-path-prefix=${CARGO_HOME}=/cargo --remap-path-prefix=${RUSTUP_HOME}=/rustup`;
 
-function cargo(args, crates) {
+function cargo(args, crates, variables = {}) {
    const packages = crates.flatMap((crate) => { return [ '-p', crate ]; }),
-         env = { ...process.env, RUSTFLAGS: `${process.env.RUSTFLAGS ?? ''} ${REMAPS}`.trim() };
+         env = { ...process.env, RUSTFLAGS: `${process.env.RUSTFLAGS ?? ''} ${REMAPS}`.trim(), ...variables };
 
    execFileSync('cargo', [ ...args, '--release', ...packages ], { cwd: PACKAGE, stdio: 'inherit', env });
 }
@@ -48,14 +57,26 @@ function ship(built, shipped) {
 // On Linux x64 the host's own toolchain builds the Lambda hosts, against the host's glibc.
 function buildLambdaHostsNatively() {
    cargo([ 'build' ], [ 'quarry-lambda' ]);
-   ship('release/bootstrap', BOOTSTRAP);
+   ship('release/bootstrap', X64_BOOTSTRAP);
 }
 
-function crossBuildForLinux() {
-   // glibc 2.28 is old enough for every Lambda runtime this package supports.
-   cargo([ 'zigbuild', '--target', `${LINUX_TARGET}.2.28` ], [ 'quarry-node', 'quarry-lambda' ]);
-   ship(`${LINUX_TARGET}/release/libquarry_node.so`, LINUX_BINDING);
-   ship(`${LINUX_TARGET}/release/bootstrap`, BOOTSTRAP);
+function crossBuildForLambda(target, binding, bootstrap) {
+   cargo([ 'zigbuild', '--target', `${target}.${GLIBC}` ], [ 'quarry-node', 'quarry-lambda' ]);
+   ship(`${target}/release/libquarry_node.so`, binding);
+   ship(`${target}/release/bootstrap`, bootstrap);
+}
+
+// The server's allocator makes its library with the `ar` and `ranlib` that it finds, and
+// those of macOS leave Linux objects out without an error.
+function getArchiveTools() {
+   const zig = execFileSync('which', [ 'zig' ], { encoding: 'utf-8' }).trim();
+
+   return { AR: `${zig} ar`, RANLIB: `${zig} ranlib` };
+}
+
+function crossBuildServer() {
+   cargo([ 'zigbuild', '--target', `${ARM64_TARGET}.${GLIBC}` ], [ 'quarry-server' ], getArchiveTools());
+   ship(`${ARM64_TARGET}/release/quarry-server`, SERVER);
 }
 
 if (!HOST_BUILDS[HOST]) {
@@ -69,7 +90,11 @@ ship(...HOST_BUILDS[HOST]);
 copyFileSync(join(PACKAGE, '../../LICENSE'), join(PACKAGE, 'LICENSE'));
 
 if (process.argv.includes('--linux')) {
-   const buildForLinux = HOST === LINUX_HOST ? buildLambdaHostsNatively : crossBuildForLinux;
-
-   buildForLinux();
+   if (HOST === LINUX_HOST) {
+      buildLambdaHostsNatively();
+   } else {
+      crossBuildForLambda(X64_TARGET, X64_BINDING, X64_BOOTSTRAP);
+   }
+   crossBuildForLambda(ARM64_TARGET, ARM64_BINDING, ARM64_BOOTSTRAP);
+   crossBuildServer();
 }

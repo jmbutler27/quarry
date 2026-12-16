@@ -998,13 +998,13 @@ pub async fn write_delta(parent: &ParentEpoch, plan: &DeltaPlan, clock: &dyn Clo
    Ok(content)
 }
 
-/// Store a written segment's objects in both tiers, its source rows in the durable tier
-/// only, so a job holds no segment's bytes once it is written. Until an epoch names the
+/// Store a written segment's objects in the durable tier and, all but its source rows, in
+/// `copy_tier`, so a job holds no segment's bytes once it is written. Until an epoch names the
 /// segment, garbage collection treats its objects as an attempt's orphans. A different
 /// object under one of its freshly named keys fails the job.
 pub async fn store_segment_files(
    durable: &dyn BlobStore,
-   serving: &dyn BlobStore,
+   copy_tier: Option<&dyn BlobStore>,
    index_id: &str,
    result: &SegmentWriteResult,
 ) -> Result<()> {
@@ -1017,8 +1017,8 @@ pub async fn store_segment_files(
          async move {
             ensure_created(create_with_confirmation(durable, &full_key, bytes.clone()).await?, &full_key)?;
 
-            if !key.starts_with(SOURCE_PREFIX) {
-               ensure_created(create_with_confirmation(serving, &full_key, bytes.clone()).await?, &full_key)?;
+            if let Some(copy_tier) = copy_tier.filter(|_| !key.starts_with(SOURCE_PREFIX)) {
+               ensure_created(create_with_confirmation(copy_tier, &full_key, bytes.clone()).await?, &full_key)?;
             }
 
             Ok::<(), QuarryError>(())

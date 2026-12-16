@@ -1,0 +1,7 @@
+*
+!Cargo.toml
+!Cargo.lock
+!crates
+**/target
+**/node_modules
+**/*.node

@@ -147,6 +147,96 @@ export type TransactionStatus =
    { state: 'applied'; epoch: number } |
    { state: 'rejected'; report: QuarantineReport };
 
+/** An index of a warm list. `objects` is `WARM_OBJECTS` of the server when omitted. */
+export interface WarmIndex {
+   index: string;
+   objects?: 'all' | 'vectors';
+}
+
+export interface WarmList {
+   version: string;
+   indexes: WarmIndex[];
+}
+
+/** What one search server tells of itself. Times are milliseconds since the Unix epoch. */
+export interface ServerStatus {
+   format: number;
+
+   /** A name that no other process has. */
+   server: string;
+
+   /** The version of Quarry. */
+   version: string;
+
+   /** The warm list that it follows, and the version of it that it has read. */
+   list: string;
+   warmList: string | null;
+
+   /**
+    * Whether every index of the newest version of the list is on its disk, but for those
+    * that are missing or too large. It can go false and true again. It does not tell whether
+    * the server takes requests, which `/readyz` does.
+    */
+   hasWarmList: boolean;
+
+   /** Why it could not read the newest version. */
+   warmListError: string | null;
+   startedAt: number;
+   disk: { bytes: number; maxBytes: number };
+   indexes: Record<string, HeldIndex>;
+}
+
+/** Epochs of an index on a server: whole on its disk, read by its searches, and newest known. */
+export interface HeldIndex {
+   local: number | null;
+   served: number | null;
+   newest: number | null;
+
+   /** The epoch that it copies now. */
+   copying?: number;
+   isTooLarge?: boolean;
+   isMissing?: boolean;
+}
+
+/** Where an index stands (docs/producers.md#index-status). */
+export interface IndexStatus {
+   index: string;
+   state: 'missing' | 'live' | 'deleted';
+
+   /** The newest epoch, and when it was committed, in ISO form; null without one. */
+   epoch: number | null;
+   committedAt: string | null;
+
+   /**
+    * Every transaction whose commit ID is at or before this one is applied or rejected.
+    * Commit IDs compare as strings.
+    */
+   appliedThrough: string | null;
+
+   /** Committed transactions that no epoch has handled, and the commit ID of the first. */
+   pending: { transactions: number; oldest: string | null };
+
+   /** What the epochs after `rejectedAfter` rejected, oldest first. */
+   rejected: RejectedTransaction[];
+
+   /**
+    * Whether `rejected` has all of them. False when the list does not reach back that far;
+    * then `status` of a commit, or the quarantine reports, tell.
+    */
+   isRejectedComplete: boolean;
+}
+
+export interface RejectedTransaction {
+   commit: string;
+   epoch: number;
+   reason: string;
+   file: string;
+   line: number | null;
+
+   /** Milliseconds since the Unix epoch. */
+   rejectedAt: number;
+}
+
 /** Why a builder rejected a whole transaction. */
 export interface QuarantineReport {
    commit: string;
@@ -208,6 +298,39 @@ export class Quarry {
 
    /** What became of a committed transaction. */
    status(indexId: string, commitId: string): Promise<TransactionStatus>;
+
+   /**
+    * Where an index stands: its newest epoch, how far transactions are applied, and which
+    * ones were rejected in the epochs after `rejectedAfter`. Pass the `epoch` of the last
+    * call there, to see each rejection once. An index that does not exist is `missing`.
+    */
+   indexStatus(indexId: string, options?: { rejectedAfter?: number }): Promise<IndexStatus>;
+
+   /**
+    * Deletes an index (docs/producers.md#deleting-an-index). Searches find it no more within
+    * its `refreshSeconds`, and no running build can bring it back. A replace that begins
+    * later creates it again. Resolves with the epoch that deletes it, also when an earlier
+    * call did, or with a null epoch when storage has nothing of the index.
+    */
+   deleteIndex(indexId: string): Promise<{ epoch: number | null }>;
+
+   /**
+    * Tells the search servers that follow a list which indexes to hold, most wanted first
+    * (docs/server.md#the-warm-list). `indexes` is the whole list. Resolves with the name of
+    * the new version, which sorts after the name of every earlier one.
+    */
+   putWarmList(list: string, indexes: WarmIndex[]): Promise<string>;
+
+   /** The newest version of a list, or null when there is none. */
+   getWarmList(list: string): Promise<WarmList | null>;
+
+   /**
+    * What each search server that follows a warm list has on its disk, without the servers
+    * that are gone (docs/server.md#the-server-status). An index is on every server when each
+    * one, also those without `hasWarmList`, has a `warmList` that is the version that named
+    * the index or a later one, and has a `local` epoch of the index.
+    */
+   listServers(list: string): Promise<ServerStatus[]>;
 
    /** Commits a settings change alone. Resolves with the commit ID. */
    setSettings(indexId: string, settings: Record<string, number>): Promise<string>;

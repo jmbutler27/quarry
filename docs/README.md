@@ -34,6 +34,8 @@ them all.
 | --- | --- |
 | [Storage](storage.md) | Object layout, the `BlobStore` contract, create with confirmation, and the S3 and file-system adapters |
 | [Run modes](run-modes.md) | Local, local against remote, and remote modes; change sources; hosts; the `quarry` command-line tool; and the events, settings, and responses of the Lambda hosts |
+| [The search server](server.md) | The `quarry-server` container: its HTTP API and errors, admission, the indexes it keeps on local disk, the warm list, the status that it writes, start and stop, configuration, logs and metrics, and the image |
+| [The region mirror](mirror.md) | How the newest epoch of an index is copied to another bucket, the records of a run, the command, and the Lambda host |
 | [Quarry on AWS Lambda](lambda.md) | How a Lambda function searches with the Node.js binding or the query function: the caches and the local replica on temporary storage, work after each response, indexes to copy at start, and many indexes in one function |
 | [Schema](schema.md) | The index schema, field kinds, query defaults, and the settings that need a rebuild |
 | [Producers](producers.md) | What producers own, the producer API, transactions and replaces, parts and commit records, and quarantine |

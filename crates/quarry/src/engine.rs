@@ -12,11 +12,11 @@ use futures::future::join_all;
 use indexmap::IndexMap;
 
 use crate::build::builder::{BuildRecord, Builder, BuilderHost, BuilderOptions};
-use crate::build::log::{get_index_prefix, get_segment_prefix, list_all};
+use crate::build::log::{get_index_prefix, get_log_prefix, get_segment_prefix, list_all};
 use crate::build::rebuild_job::{RebuildMode, RebuildTask};
-use crate::build::settings::get_effective_settings;
+use crate::build::settings::{get_effective_settings, DEFAULT_SETTINGS};
 use crate::cache::index_heat::IndexHeat;
-use crate::cache::lru_cache::{Admit, LruCache};
+use crate::cache::lru_cache::{Admit, CacheStats, LruCache};
 use crate::clock::{Clock, SystemClock};
 use crate::errors::{QuarryError, Result};
 use crate::gc::collect::{collect, CollectOptions, CollectionRecord};
@@ -28,10 +28,17 @@ use crate::query::request::{normalize_request, Claim, NormalizedRequest, SearchR
 use crate::query::rewrite::{suggest_epoch, SuggestResponse};
 use crate::query::search::{search_epoch, EpochView, SearchContext, SearchResponse};
 use crate::query::segment_reader::{CachedObject, TieredStore};
-use crate::storage::blob_store::BlobStore;
+use crate::storage::blob_store::{BlobStore, ListOptions};
 use crate::storage::keys::assert_valid_index_id;
 
 const DEFAULT_CACHE_BYTES: u64 = 512 * 1024 * 1024;
+const DEFAULT_MANIFEST_CACHE_BYTES: u64 = 64 * 1024 * 1024;
+const DEFAULT_MAX_SWITCH_DELAY_MILLIS: i64 = 300_000;
+
+/// How long after a listing of a log starts another search uses the epoch that is known, when
+/// that listing has not succeeded. Without it, each search of an index waits for the timeout
+/// of its own listing when storage does not answer.
+const LIST_PAUSE_MILLIS: i64 = 10_000;
 const LIST_TIMEOUT: Duration = Duration::from_millis(2000);
 const STALE_LIMIT_MILLIS: f64 = 15.0 * 60.0 * 1000.0;
 
@@ -52,6 +59,11 @@ pub struct EngineOptions {
    /// The memory cache's bound, shared by every index; 512 MiB when omitted.
    pub cache_bytes: Option<u64>,
 
+   /// The bound of the manifests kept in memory, in bytes of their stored form; 64 MiB when
+   /// omitted. A large index's manifest is a few hundred kilobytes, and each new epoch has
+   /// one.
+   pub manifest_cache_bytes: Option<u64>,
+
    /// The system clock when omitted.
    pub clock: Option<Arc<dyn Clock>>,
 
@@ -65,6 +77,9 @@ pub struct EngineOptions {
    /// bounds the builder's memory.
    pub max_segment_units: Option<u64>,
 
+   /// The most memory that the documents of one such segment take, by estimate.
+   pub max_segment_bytes: Option<u64>,
+
    /// How a rebuild runs (docs/builder.md#rebuild-modes).
    pub rebuild_mode: Option<RebuildMode>,
 
@@ -76,6 +91,21 @@ pub struct EngineOptions {
    /// (docs/query.md#sharing-one-worker-across-many-indexes). The host may share it with
    /// its local replica.
    pub index_heat: Option<Arc<IndexHeat>>,
+
+   /// Whether `durable` and `serving` are one store (docs/run-modes.md#one-tier). Builds then
+   /// copy no object to the serving tier, and garbage collection deletes each object once.
+   pub has_one_tier: bool,
+
+   /// How long searches stay on an index's local epoch after a newer one is found
+   /// ([`Engine::set_local_epoch`]); 300 seconds by default.
+   pub max_switch_delay_millis: i64,
+}
+
+/// The epoch that an index's searches read, and the newest one known.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ServedEpoch {
+   pub served: u64,
+   pub newest: u64,
 }
 
 impl EngineOptions {
@@ -85,14 +115,23 @@ impl EngineOptions {
          durable,
          serving,
          cache_bytes: None,
+         manifest_cache_bytes: None,
          clock: None,
          random: None,
          host: None,
          max_segment_units: None,
+         max_segment_bytes: None,
          rebuild_mode: None,
          rebuild_budget_millis: None,
          index_heat: None,
+         has_one_tier: false,
+         max_switch_delay_millis: DEFAULT_MAX_SWITCH_DELAY_MILLIS,
       }
+   }
+
+   /// Options with every default, over one store that is both tiers.
+   pub fn with_one_tier(store: Arc<dyn BlobStore>) -> EngineOptions {
+      EngineOptions { has_one_tier: true, ..EngineOptions::new(store.clone(), store) }
    }
 }
 
@@ -119,17 +158,118 @@ impl Default for GcOptions {
    }
 }
 
+/// An epoch that a listing found, and when the listing was due, which is the latest that a
+/// worker that refreshes on time would have found it. A host can list the log of an index
+/// that nobody searches less often, and that must not add to the limit.
 #[derive(Debug, Clone, Copy)]
+struct FoundEpoch {
+   epoch: u64,
+   due_at: i64,
+}
+
+#[derive(Debug, Clone)]
 struct CachedEpoch {
    epoch: u64,
    confirmed_at: i64,
+
+   /// The index's `refreshSeconds`, in milliseconds, from the newest manifest read. It is
+   /// here because the manifest cache can drop the manifest before the next refresh.
+   refresh_millis: f64,
+
+   /// Whether the newest epoch, once its manifest is read, deletes the index.
+   is_deleted: bool,
+
+   /// When a listing that has not succeeded started.
+   listing_at: Option<i64>,
+
+   /// The newest epoch that a search that names no epoch has read, or 0.
+   served: u64,
+
+   /// The epoch whose objects the host has on local disk.
+   local: Option<u64>,
+
+   /// The epochs newer than the served and local ones, oldest first.
+   waiting: Vec<FoundEpoch>,
+}
+
+impl CachedEpoch {
+   fn new(epoch: u64) -> CachedEpoch {
+      CachedEpoch {
+         epoch,
+         confirmed_at: 0,
+         refresh_millis: DEFAULT_SETTINGS.refresh_seconds * 1000.0,
+         is_deleted: false,
+         listing_at: None,
+         served: 0,
+         local: None,
+         waiting: Vec::new(),
+      }
+   }
+
+   fn confirm(&mut self, newest: u64, now: i64) {
+      if newest > self.epoch {
+         let due_at = self.confirmed_at.saturating_add(self.refresh_millis as i64).min(now);
+
+         self.waiting.push(FoundEpoch { epoch: newest, due_at });
+         self.epoch = newest;
+         self.is_deleted = false;
+      }
+      self.confirmed_at = now;
+      self.listing_at = None;
+   }
+
+   /// Note that a listing starts, or return the known epoch to use in its place: while
+   /// another listing runs or has just failed, and the known epoch is not too old to use.
+   fn start_listing(&mut self, now: i64) -> Option<u64> {
+      let is_paused = self.listing_at.is_some_and(|at| (0..LIST_PAUSE_MILLIS).contains(&(now - at)));
+      let is_usable = ((now - self.confirmed_at) as f64) < self.refresh_millis + STALE_LIMIT_MILLIS;
+
+      if is_paused && is_usable {
+         return Some(self.epoch);
+      }
+
+      self.listing_at = Some(now);
+      None
+   }
+
+   /// The epoch for a search that names none: the local one while a newer one has waited
+   /// less than the limit, and otherwise the newest. Searches never go back to an epoch
+   /// older than one they have read.
+   fn choose(&mut self, now: i64, max_delay_millis: i64) -> u64 {
+      let is_waiting = self.waiting.first().is_some_and(|first| now - first.due_at < max_delay_millis);
+      let local = self.local.filter(|local| is_waiting && *local >= self.served);
+
+      if local.is_none() {
+         self.waiting.clear();
+      }
+
+      self.served = local.unwrap_or(self.epoch);
+      self.served
+   }
 }
 
 /// What a worker keeps of one epoch's manifest: its settings, for the refresh interval,
 /// and the view queries read, built once rather than per query.
 struct CachedManifest {
+   /// The sizes of the epoch's objects outside its segments, by their paths.
+   object_bytes: HashMap<String, u64>,
    settings: Option<IndexMap<String, f64>>,
+   is_deleted: bool,
    view: Arc<EpochView>,
+}
+
+impl CachedManifest {
+   /// The manifest, unless its epoch deletes the index.
+   fn check_live(self: Arc<Self>) -> Result<Arc<CachedManifest>> {
+      match self.is_deleted {
+         true => Err(make_deleted_error(&self.view.index)),
+         false => Ok(self),
+      }
+   }
+}
+
+fn make_deleted_error(index_id: &str) -> QuarryError {
+   QuarryError::NotFound(format!("index {index_id} is deleted"))
 }
 
 /// The engine's entry points (docs/run-modes.md). Query workers keep each index's newest
@@ -142,17 +282,23 @@ pub struct Engine {
    random: Arc<dyn RandomSource>,
    host: Option<Arc<dyn BuilderHost>>,
    max_segment_units: Option<u64>,
+   max_segment_bytes: Option<u64>,
    rebuild_mode: Option<RebuildMode>,
    rebuild_budget_millis: Option<u64>,
    index_heat: Option<Arc<IndexHeat>>,
    context: SearchContext,
+   has_one_tier: bool,
+   max_switch_delay_millis: i64,
    epochs: Mutex<HashMap<String, CachedEpoch>>,
-   manifests: Mutex<HashMap<String, Arc<CachedManifest>>>,
+   manifests: LruCache<Arc<CachedManifest>>,
 }
 
 impl Engine {
    pub fn new(options: EngineOptions) -> Engine {
-      let store = TieredStore::new(options.serving.clone(), options.durable.clone());
+      let store = match options.has_one_tier {
+         true => TieredStore::with_one_tier(options.serving.clone()),
+         false => TieredStore::new(options.serving.clone(), options.durable.clone()),
+      };
       let admit = options.index_heat.clone().map(|heat| -> Admit { Box::new(move |key: &str| heat.is_key_hot(key)) });
       let cache: LruCache<CachedObject> = LruCache::with_admit(options.cache_bytes.unwrap_or(DEFAULT_CACHE_BYTES), admit);
 
@@ -163,15 +309,24 @@ impl Engine {
          random: options.random.unwrap_or_else(|| Arc::new(SystemRandom)),
          host: options.host,
          max_segment_units: options.max_segment_units,
+         max_segment_bytes: options.max_segment_bytes,
          rebuild_mode: options.rebuild_mode,
          rebuild_budget_millis: options.rebuild_budget_millis,
          index_heat: options.index_heat,
          context: SearchContext { store: Arc::new(store), cache: Arc::new(cache) },
+         has_one_tier: options.has_one_tier,
+         max_switch_delay_millis: options.max_switch_delay_millis,
          epochs: Mutex::new(HashMap::new()),
-         manifests: Mutex::new(HashMap::new()),
+         manifests: LruCache::new(options.manifest_cache_bytes.unwrap_or(DEFAULT_MANIFEST_CACHE_BYTES)),
       }
    }
 
+   /// What the memory cache holds, and how often it answered.
+   pub fn get_cache_stats(&self) -> CacheStats {
+      self.context.cache.get_stats()
+   }
+
+   /// Count a query of an index that exists: a caller can name any number that do not.
    fn record_query(&self, index: &str) {
       if let Some(heat) = &self.index_heat {
          heat.record(index);
@@ -187,10 +342,11 @@ impl Engine {
 
    /// Record a request and resolve its epoch, the newest when it names none, and its defaults.
    async fn resolve_request(&self, request: &SearchRequest) -> Result<(Arc<CachedManifest>, NormalizedRequest)> {
+      let epoch = self.resolve_epoch(&request.index, request.epoch.map(|epoch| epoch as u64)).await?;
+
       self.record_query(&request.index);
 
-      let epoch = self.resolve_epoch(&request.index, request.epoch.map(|epoch| epoch as u64)).await?;
-      let manifest = self.get_manifest(&request.index, epoch).await?;
+      let manifest = self.get_manifest(&request.index, epoch).await?.check_live()?;
       let normalized = normalize_request(request, &manifest.view.schema)?;
 
       Ok((manifest, normalized))
@@ -208,21 +364,32 @@ impl Engine {
    /// when the manifest records them and their roles, for a host that copies an index to
    /// local disk before its queries arrive (docs/query.md#warming-a-new-worker).
    pub async fn list_query_objects(&self, index_id: &str) -> Result<Vec<QueryObject>> {
-      let epoch = self.get_newest_epoch(index_id).await?;
-      let manifest = self.get_manifest(index_id, epoch).await?;
+      let epoch = self.find_newest_epoch(index_id).await?;
+
+      self.list_epoch_objects(index_id, epoch).await
+   }
+
+   /// [`list_query_objects`](Self::list_query_objects) for one epoch, the newest or not.
+   pub async fn list_epoch_objects(&self, index_id: &str, epoch: u64) -> Result<Vec<QueryObject>> {
+      let manifest = self.get_manifest(index_id, epoch).await?.check_live()?;
       let view = &manifest.view;
       let prefix = get_index_prefix(index_id);
       let shared = view.shared_dictionary.iter().flat_map(|shared| {
          [(&shared.index, ObjectRole::Small), (&shared.blocks, ObjectRole::Dictionary)].map(|(path, role)| QueryObject {
             key: format!("{prefix}{path}"),
-            bytes: None,
+            bytes: manifest.object_bytes.get(path).copied(),
             role,
          })
       });
+      // Queries look terms up in the shared dictionary for the segments it covers, so
+      // those segments' own dictionaries are never read.
+      let covered: Vec<&String> = view.shared_dictionary.iter().flat_map(|shared| &shared.segments).collect();
       let segments = view.segments.iter().flat_map(|segment| {
          let folder = get_segment_prefix(index_id, &segment.id);
+         let is_covered = covered.contains(&&segment.id);
+         let is_read = move |path: &String| !is_covered || (*path != segment.dict.blocks && *path != segment.dict.index);
 
-         segment.list_query_objects().into_iter().map(move |(path, bytes, role)| QueryObject {
+         segment.list_query_objects().into_iter().filter(move |(path, _, _)| is_read(path)).map(move |(path, bytes, role)| QueryObject {
             key: format!("{folder}{path}"),
             bytes: Some(bytes),
             role,
@@ -259,10 +426,11 @@ impl Engine {
    /// Fetch documents by ID (docs/query.md#get-by-id): the stored fields and version of
    /// each ID eligible in the epoch, the newest when `epoch` is `None`, for `claims`.
    pub async fn get(&self, index_id: &str, ids: &[String], epoch: Option<u64>, claims: Option<Vec<Claim>>) -> Result<GetResponse> {
+      let epoch = self.resolve_epoch(index_id, epoch).await?;
+
       self.record_query(index_id);
 
-      let epoch = self.resolve_epoch(index_id, epoch).await?;
-      let manifest = self.get_manifest(index_id, epoch).await?;
+      let manifest = self.get_manifest(index_id, epoch).await?.check_live()?;
 
       get_epoch(&self.context, &manifest.view, ids, claims.as_deref().unwrap_or(&[])).await
    }
@@ -270,6 +438,12 @@ impl Engine {
    /// Run the builder loop for one index until nothing is due.
    pub async fn build(&self, index_id: &str) -> Result<Vec<BuildRecord>> {
       self.make_builder().build(index_id).await
+   }
+
+   /// As [`Engine::build`], but a build that stops with an error leaves the records of the
+   /// epochs that it committed before.
+   pub async fn build_into(&self, index_id: &str, records: &mut Vec<BuildRecord>) -> Result<()> {
+      self.make_builder().build_into(index_id, records).await
    }
 
    /// Run one stored rebuild task, for a host that fans a `parallel` rebuild's tasks out
@@ -298,6 +472,7 @@ impl Engine {
       let collect_options = CollectOptions {
          durable: &*self.durable,
          serving: &*self.serving,
+         has_one_tier: self.has_one_tier,
          clock: &*self.clock,
          random: &*self.random,
          sweep_serving: options.sweep_serving,
@@ -309,12 +484,19 @@ impl Engine {
       collect(index_id, &collect_options).await
    }
 
+   /// Whether a build of the index would find work now.
+   pub async fn has_build_work(&self, index_id: &str) -> Result<bool> {
+      self.make_builder().has_work(index_id).await
+   }
+
    fn make_builder(&self) -> Builder {
       Builder::new(BuilderOptions {
          clock: Some(self.clock.clone()),
          random: Some(self.random.clone()),
          host: self.host.clone(),
+         has_one_tier: self.has_one_tier,
          max_segment_units: self.max_segment_units.map(|units| units as usize),
+         max_segment_bytes: self.max_segment_bytes.map(|bytes| bytes as usize),
          rebuild_mode: self.rebuild_mode,
          rebuild_budget_millis: self.rebuild_budget_millis.map(|millis| millis as i64),
          ..BuilderOptions::new(self.durable.clone(), self.serving.clone())
@@ -327,17 +509,30 @@ impl Engine {
    /// is refused as a missing epoch is, so a caller cannot read old content, or content
    /// with old audiences, for longer than that.
    async fn resolve_epoch(&self, index_id: &str, pinned: Option<u64>) -> Result<u64> {
-      let newest = self.get_newest_epoch(index_id).await?;
-      let Some(pinned) = pinned.filter(|pinned| *pinned < newest) else {
-         return Ok(pinned.unwrap_or(newest));
+      let newest = self.find_newest_epoch(index_id).await?;
+
+      // Also while searches would stay on the local epoch: a deleted index must not go on.
+      if self.is_deleted(index_id) {
+         return Err(make_deleted_error(index_id));
+      }
+
+      let Some(pinned) = pinned else {
+         let now = self.clock.now();
+
+         return Ok(lock(&self.epochs).get_mut(index_id).map_or(newest, |cached| cached.choose(now, self.max_switch_delay_millis)));
       };
+
+      if pinned >= newest {
+         return Ok(pinned);
+      }
+
       let gone = || QuarryError::NotFound(format!("epoch {pinned} of {index_id} is too old to pin"));
-      let replacement = match self.get_manifest(index_id, pinned + 1).await {
+      let replacement = match self.get_replacement(index_id, pinned).await {
          Ok(manifest) => manifest,
          Err(QuarryError::NotFound(_)) => return Err(gone()),
          Err(err) => return Err(err),
       };
-      let settings = get_effective_settings(self.get_manifest(index_id, newest).await?.settings.as_ref());
+      let settings = get_effective_settings(self.get_manifest(index_id, newest).await?.check_live()?.settings.as_ref());
       let replaced_for = (self.clock.now() - replacement.view.created_at_millis) as f64;
 
       match replaced_for > settings.rollback_seconds * 1000.0 {
@@ -346,48 +541,98 @@ impl Engine {
       }
    }
 
-   async fn get_newest_epoch(&self, index_id: &str) -> Result<u64> {
-      assert_valid_index_id(index_id)?;
-
-      let cached = lock(&self.epochs).get(index_id).copied();
-      let now = self.clock.now();
-      let cached_settings = cached.and_then(|cached| {
-         lock(&self.manifests).get(&get_manifest_key(index_id, cached.epoch)).and_then(|manifest| manifest.settings.clone())
-      });
-      let refresh_millis = match cached {
-         Some(_) => get_effective_settings(cached_settings.as_ref()).refresh_seconds * 1000.0,
-         None => 0.0,
-      };
-
-      if let Some(cached) = cached.filter(|cached| ((now - cached.confirmed_at) as f64) < refresh_millis) {
-         return Ok(cached.epoch);
+   /// The manifest of the epoch that replaced another: the next one in the log, which is
+   /// not always the next number, because a mirrored log can leave out epochs.
+   async fn get_replacement(&self, index_id: &str, epoch: u64) -> Result<Arc<CachedManifest>> {
+      match self.get_manifest(index_id, epoch + 1).await {
+         Err(QuarryError::NotFound(_)) => {}
+         found => return found,
       }
 
-      match self.list_newest_epoch(index_id, cached).await {
+      let options = ListOptions {
+         start_after: Some(format!("{}{}", get_index_prefix(index_id), get_log_key(epoch))),
+         delimiter: None,
+         limit: Some(1),
+      };
+      let listing = self.durable.list(&get_log_prefix(index_id), options).await?;
+
+      match listing.entries.first().and_then(|entry| get_epoch_from_log_key(&entry.key)) {
+         Some(next) => self.get_manifest(index_id, next).await,
+         None => Err(QuarryError::NotFound(format!("an epoch after {epoch} of {index_id}"))),
+      }
+   }
+
+   /// Tell the engine which epoch of an index has all its objects on local disk, or `None`
+   /// when none has. While the engine knows a newer epoch, searches that name no epoch stay
+   /// on the local one, until the host has copied the newer one and calls this again, or for
+   /// `max_switch_delay_millis` (docs/query.md#copy-then-switch). Does nothing for an index
+   /// whose log was never listed.
+   pub fn set_local_epoch(&self, index_id: &str, epoch: Option<u64>) {
+      if let Some(cached) = lock(&self.epochs).get_mut(index_id) {
+         cached.local = epoch;
+         cached.waiting.retain(|waiting| epoch.is_none_or(|epoch| waiting.epoch > epoch));
+      }
+   }
+
+   /// Whether the newest epoch of an index is known to delete it.
+   pub fn is_deleted(&self, index_id: &str) -> bool {
+      lock(&self.epochs).get(index_id).is_some_and(|cached| cached.is_deleted)
+   }
+
+   /// The epoch that an index's searches read last, and the newest known, when a search has
+   /// read one.
+   pub fn get_served_epoch(&self, index_id: &str) -> Option<ServedEpoch> {
+      let epochs = lock(&self.epochs);
+      let cached = epochs.get(index_id).filter(|cached| cached.served > 0)?;
+
+      Some(ServedEpoch { served: cached.served, newest: cached.epoch })
+   }
+
+   /// The newest epoch of an index, from its log when the refresh interval has passed, and
+   /// otherwise as last seen. Searches can still be on the local epoch.
+   pub async fn find_newest_epoch(&self, index_id: &str) -> Result<u64> {
+      assert_valid_index_id(index_id)?;
+
+      let cached = lock(&self.epochs).get(index_id).map(|cached| (cached.epoch, cached.confirmed_at, cached.refresh_millis));
+      let now = self.clock.now();
+
+      if let Some((epoch, ..)) = cached.filter(|(_, confirmed_at, refresh_millis)| ((now - confirmed_at) as f64) < *refresh_millis) {
+         return Ok(epoch);
+      }
+
+      if let Some(epoch) = lock(&self.epochs).get_mut(index_id).and_then(|cached| cached.start_listing(now)) {
+         return Ok(epoch);
+      }
+
+      match self.list_newest_epoch(index_id, cached.map(|(epoch, ..)| epoch)).await {
          Ok(newest) => {
-            lock(&self.epochs).insert(index_id.to_string(), CachedEpoch { epoch: newest, confirmed_at: now });
-            Ok(newest)
+            let mut epochs = lock(&self.epochs);
+            let cached = epochs.entry(index_id.to_string()).or_insert_with(|| CachedEpoch::new(newest));
+
+            cached.confirm(newest, now);
+            Ok(cached.epoch)
          }
          Err(err) => {
             let is_listing_failure = !matches!(err, QuarryError::NotFound(_));
-            let usable =
-               cached.filter(|cached| is_listing_failure && ((now - cached.confirmed_at) as f64) < refresh_millis + STALE_LIMIT_MILLIS);
+            let usable = cached.filter(|(_, confirmed_at, refresh_millis)| {
+               is_listing_failure && ((now - confirmed_at) as f64) < refresh_millis + STALE_LIMIT_MILLIS
+            });
 
-            usable.map(|cached| cached.epoch).ok_or(err)
+            usable.map(|(epoch, ..)| epoch).ok_or(err)
          }
       }
    }
 
-   async fn list_newest_epoch(&self, index_id: &str, cached: Option<CachedEpoch>) -> Result<u64> {
+   async fn list_newest_epoch(&self, index_id: &str, known: Option<u64>) -> Result<u64> {
       let prefix = get_index_prefix(index_id);
       let log_prefix = format!("{prefix}log/");
-      let start_after = cached.map(|cached| format!("{prefix}{}", get_log_key(cached.epoch)));
+      let start_after = known.map(|epoch| format!("{prefix}{}", get_log_key(epoch)));
       let listing = tokio::time::timeout(LIST_TIMEOUT * 2, list_all(&*self.durable, &log_prefix, start_after.as_deref(), None))
          .await
          .map_err(|_| QuarryError::Other("timed out".to_string()))??;
 
       let listed = listing.entries.iter().map(|entry| get_epoch_from_log_key(&entry.key).unwrap_or(0));
-      let newest = listed.fold(cached.map_or(0, |cached| cached.epoch), u64::max);
+      let newest = listed.fold(known.unwrap_or(0), u64::max);
 
       if newest == 0 {
          return Err(QuarryError::NotFound(log_prefix));
@@ -399,12 +644,20 @@ impl Engine {
    async fn get_manifest(&self, index_id: &str, epoch: u64) -> Result<Arc<CachedManifest>> {
       assert_valid_index_id(index_id)?;
 
-      let key = get_manifest_key(index_id, epoch);
+      let manifest = self.manifests.get_or_load(&get_manifest_key(index_id, epoch), || self.read_manifest(index_id, epoch)).await?;
 
-      if let Some(cached) = lock(&self.manifests).get(&key) {
-         return Ok(cached.clone());
+      // Here and not where it is read, because a pin can read it before the log shows it.
+      if manifest.is_deleted {
+         if let Some(cached) = lock(&self.epochs).get_mut(index_id).filter(|cached| cached.epoch == epoch) {
+            cached.is_deleted = true;
+         }
       }
 
+      Ok(manifest)
+   }
+
+   /// Read and parse a manifest, with its stored size.
+   async fn read_manifest(&self, index_id: &str, epoch: u64) -> Result<(Arc<CachedManifest>, u64)> {
       let bytes = self.durable.get(&format!("{}{}", get_index_prefix(index_id), get_log_key(epoch)), None).await?;
       let manifest = parse_manifest(&bytes)?;
 
@@ -418,10 +671,22 @@ impl Engine {
          synonyms: manifest.synonyms,
          shared_dictionary: manifest.shared_dictionary,
       };
-      let cached = Arc::new(CachedManifest { settings: manifest.settings, view: Arc::new(view) });
 
-      lock(&self.manifests).insert(key, cached.clone());
-      Ok(cached)
+      if let Some(cached) = lock(&self.epochs).get_mut(index_id).filter(|cached| cached.epoch == epoch) {
+         cached.refresh_millis = get_effective_settings(manifest.settings.as_ref()).refresh_seconds * 1000.0;
+      }
+
+      let object_bytes = manifest.objects.iter().map(|(path, object)| (path.clone(), object.bytes)).collect();
+
+      Ok((
+         Arc::new(CachedManifest {
+            object_bytes,
+            settings: manifest.settings,
+            is_deleted: manifest.deleted_at.is_some(),
+            view: Arc::new(view),
+         }),
+         bytes.len() as u64,
+      ))
    }
 }
 
@@ -438,7 +703,7 @@ mod tests {
    use super::*;
    use crate::query::request::{Filter, NormalizedRequest};
    use crate::schema::index_schema::{list_exact_variants, list_text_field_variants};
-   use crate::storage::blob_store::{ByteRange, ListOptions};
+   use crate::storage::blob_store::ByteRange;
    use crate::storage::fs_blob_store::FsBlobStore;
    use crate::synonyms::expand::SynonymIndex;
    use crate::synonyms::synonym_set::parse_synonym_set;
@@ -601,7 +866,7 @@ mod tests {
       }
 
       let engine = Engine::new(EngineOptions::new(durable.clone(), serving.clone()));
-      let epoch = engine.get_newest_epoch("sample").await.unwrap();
+      let epoch = engine.find_newest_epoch("sample").await.unwrap();
       let cached = engine.get_manifest("sample", epoch).await.unwrap();
       let bytes = durable.get("indexes/sample/log/000000000001.json", None).await.unwrap();
       let manifest = parse_manifest(&bytes).unwrap();
@@ -611,7 +876,7 @@ mod tests {
 
       exact_variants.sort();
       out["newestEpoch"] = json!(epoch);
-      out["missingEpoch"] = json!(engine.get_newest_epoch("nope").await.err().map_or("ok", |err| error_kind(&err)));
+      out["missingEpoch"] = json!(engine.find_newest_epoch("nope").await.err().map_or("ok", |err| error_kind(&err)));
       out["manifest"] = json!({
           "index": view.index,
           "epoch": view.epoch,

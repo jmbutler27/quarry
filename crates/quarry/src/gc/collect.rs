@@ -22,6 +22,7 @@ use crate::build::rebuild_job::MERGE_JOB;
 use crate::build::settings::{get_effective_settings, IndexSettings};
 use crate::clock::Clock;
 use crate::errors::{QuarryError, Result};
+use crate::gc::notice::{get_notices_prefix, write_notice, DELETE_LIMIT, NOTICE_LIFE_MILLIS};
 use crate::ids::ksuid::{generate_ksuid, get_ksuid_timestamp_seconds, is_ksuid, RandomSource};
 use crate::manifest::manifest::{get_epoch_from_log_key, parse_manifest, Manifest};
 use crate::storage::blob_store::{BlobStore, ListEntry, PutResult};
@@ -113,6 +114,9 @@ pub struct CollectionRecord {
 pub struct CollectOptions<'a> {
    pub durable: &'a dyn BlobStore,
    pub serving: &'a dyn BlobStore,
+
+   /// Whether `durable` and `serving` are one store, so that each object is deleted once.
+   pub has_one_tier: bool,
    pub clock: &'a dyn Clock,
    pub random: &'a dyn RandomSource,
 
@@ -340,9 +344,20 @@ impl Remaining {
 
       Ok(get_ksuid_timestamp_seconds(watermark)? as f64 - self.settings.lag_seconds - self.settings.skew_tolerance_seconds)
    }
+
+   /// The earliest commit-record timestamp that this epoch can still need. What was committed
+   /// before the second of a delete also began before it, so it can never apply after it, and
+   /// no later watermark may ever come to free it.
+   fn get_cut(&self) -> Result<f64> {
+      let window = self.window_start()?;
+
+      Ok(self.manifest.deleted_at.map_or(window, |at| window.max((at / 1000) as f64)))
+   }
 }
 
+#[derive(Clone)]
 struct Marker {
+   key: String,
    last_modified: i64,
    objects: Vec<String>,
    limits: Limits,
@@ -363,6 +378,13 @@ enum JobStatus {
    Unknown,
 }
 
+/// A run's deletion notice: its key, when it was written, and what the markers list since.
+struct Announced {
+   key: String,
+   at: Instant,
+   marked: HashSet<String>,
+}
+
 /// What step 3 needs to decide whether a data object can go.
 struct DataRule {
    referenced: HashSet<String>,
@@ -378,6 +400,32 @@ impl DataRule {
          && (self.now - last_modified) as f64 > self.orphan_millis
          && !self.protected.contains(relative_key)
          && self.newest_log_modified > last_modified
+   }
+}
+
+/// Write a marker of an epoch under a fresh name: its objects are not deleted for the grace
+/// period, which starts now. Returns the grace period that the epoch's own settings give, in
+/// milliseconds; a collector uses that or a longer one. An `Exists` that is not this
+/// marker's own bytes fails, since a marker that lists other objects protects nothing.
+pub(crate) async fn write_marker(
+   store: &dyn BlobStore,
+   index_id: &str,
+   manifest: &Manifest,
+   clock: &dyn Clock,
+   random: &dyn RandomSource,
+) -> Result<f64> {
+   let limits = Limits::of_manifest(manifest, &get_effective_settings(manifest.settings.as_ref()));
+   let marker = json!({
+      "epoch": manifest.epoch,
+      "builder": manifest.builder,
+      "objects": list_referenced_objects(manifest),
+      "settings": limits.to_json(),
+   });
+   let key = format!("{}gc/{}-{}.json", get_index_prefix(index_id), manifest.epoch, generate_ksuid(clock, random)?);
+
+   match create_with_confirmation(store, &key, Bytes::from(marker.to_string())).await? {
+      PutResult::Created => Ok(limits.grace_millis()),
+      PutResult::Exists => Err(QuarryError::Other(format!("garbage-collection marker {key} exists with other content"))),
    }
 }
 
@@ -493,7 +541,7 @@ impl<'a> Run<'a> {
 
       self.record.retained_epochs = remaining.iter().map(|item| item.epoch).collect();
 
-      let (markers, old_markers) = self.read_markers().await?;
+      let (markers, old_markers) = self.read_markers(&[]).await?;
       let limits = remaining
          .iter()
          .map(|item| Limits::of_manifest(&item.manifest, &item.settings))
@@ -522,17 +570,8 @@ impl<'a> Run<'a> {
             continue;
          };
          let manifest = parse_manifest(&bytes)?;
-         let settings = get_effective_settings(manifest.settings.as_ref());
-         let marker = json!({
-            "epoch": item.epoch,
-            "builder": manifest.builder,
-            "objects": list_referenced_objects(&manifest),
-            "settings": Limits::of_manifest(&manifest, &settings).to_json(),
-         });
-         let ksuid = generate_ksuid(self.options.clock, self.options.random)?;
-         let key = format!("{}gc/{}-{ksuid}.json", self.prefix, item.epoch);
 
-         self.create_marker(&key, Bytes::from(marker.to_string())).await?;
+         write_marker(self.durable(), &self.index_id, &manifest, self.options.clock, self.options.random).await?;
          self.durable().delete(&item.key).await?;
          self.record.deleted.log_entries += 1;
          self.record.bytes_freed += bytes.len() as u64;
@@ -541,22 +580,13 @@ impl<'a> Run<'a> {
       Ok(())
    }
 
-   /// Create a marker under its fresh name. An `Exists` that is not this run's own bytes
-   /// fails the run, since a marker that lists other objects protects nothing.
-   async fn create_marker(&self, key: &str, body: Bytes) -> Result<()> {
-      if create_with_confirmation(self.durable(), key, body).await? == PutResult::Created {
-         return Ok(());
-      }
-
-      Err(QuarryError::Other(format!("garbage-collection marker {key} exists with other content")))
-   }
-
    /// Read each retained epoch's manifest and state object, oldest first, a few at a time.
    async fn read_remaining(&self, kept: &[&LogItem], newest_manifest: Manifest) -> Result<Vec<Remaining>> {
       let (durable, prefix) = (self.durable(), self.prefix.as_str());
       let (newest, older) = kept.split_last().ok_or_else(|| QuarryError::other("the retention set is empty"))?;
-      let manifests = stream::iter(older.iter())
-         .map(|item| async move { Ok::<_, QuarryError>((item.epoch, parse_manifest(&durable.get(&item.key, None).await?)?)) })
+      let older: Vec<(u64, String)> = older.iter().map(|item| (item.epoch, item.key.clone())).collect();
+      let manifests = stream::iter(older)
+         .map(|(epoch, key)| async move { Ok::<_, QuarryError>((epoch, parse_manifest(&durable.get(&key, None).await?)?)) })
          .buffered(READ_CONCURRENCY)
          .chain(stream::once(async { Ok((newest.epoch, newest_manifest)) }));
 
@@ -575,30 +605,35 @@ impl<'a> Run<'a> {
          .await
    }
 
-   /// Read every marker younger than a day, and list the older ones, which no grace
-   /// period can still need, for deletion after step 3.
-   async fn read_markers(&self) -> Result<(Vec<Marker>, Vec<ListEntry>)> {
+   /// Read every marker younger than a day, all but those in `known`, and list the older
+   /// ones, which no grace period can still need, for deletion after step 3.
+   async fn read_markers(&self, known: &[Marker]) -> Result<(Vec<Marker>, Vec<ListEntry>)> {
       let listing = list_all(self.durable(), &format!("{}gc/", self.prefix), None, None).await?;
       let (young, old): (Vec<ListEntry>, Vec<ListEntry>) =
          listing.entries.into_iter().partition(|entry| self.age(entry.last_modified) < DAY_MILLIS);
+      let known_keys: HashSet<&str> = known.iter().map(|marker| marker.key.as_str()).collect();
+      let young: Vec<ListEntry> = young.into_iter().filter(|entry| !known_keys.contains(entry.key.as_str())).collect();
       let durable = self.durable();
-      let bodies: Vec<Option<(i64, Bytes)>> =
-         stream::iter(young)
-            .map(|entry| async move {
-               Ok::<_, QuarryError>(get_if_present(durable, &entry.key).await?.map(|bytes| (entry.last_modified, bytes)))
-            })
-            .buffered(READ_CONCURRENCY)
-            .try_collect()
-            .await?;
+      let bodies: Vec<Option<(ListEntry, Bytes)>> = stream::iter(young)
+         .map(|entry| async move { Ok::<_, QuarryError>(get_if_present(durable, &entry.key).await?.map(|bytes| (entry, bytes))) })
+         .buffered(READ_CONCURRENCY)
+         .try_collect()
+         .await?;
       let markers = bodies
          .into_iter()
          .flatten()
-         .map(|(last_modified, bytes)| {
+         .map(|(entry, bytes)| {
             let body: MarkerBody = serde_json::from_slice(&bytes)
                .map_err(|err| QuarryError::CorruptData(format!("invalid garbage-collection marker: {err}")))?;
 
-            Ok(Marker { last_modified, objects: body.objects, limits: Limits::of_marker(&body.settings) })
+            Ok(Marker {
+               key: entry.key,
+               last_modified: entry.last_modified,
+               objects: body.objects,
+               limits: Limits::of_marker(&body.settings),
+            })
          })
+         .chain(known.iter().cloned().map(Ok))
          .collect::<Result<Vec<Marker>>>()?;
 
       Ok((markers, old))
@@ -741,12 +776,9 @@ impl<'a> Run<'a> {
       limits: Limits,
       newest_log_modified: i64,
    ) -> Result<()> {
-      let grace_millis = limits.grace_millis();
       let mut protected = job_objects;
 
-      for marker in markers.iter().filter(|marker| (self.age(marker.last_modified) as f64) < grace_millis) {
-         protected.extend(marker.objects.iter().cloned());
-      }
+      protected.extend(self.list_marked(markers, limits));
 
       let rule = DataRule {
          referenced: remaining.iter().flat_map(|item| list_referenced_objects(&item.manifest)).collect(),
@@ -755,32 +787,94 @@ impl<'a> Run<'a> {
          newest_log_modified,
          now: self.now,
       };
-      let (durable, serving) = (self.durable(), self.options.serving);
+      let (durable, serving, has_one_tier) = (self.durable(), self.options.serving, self.options.has_one_tier);
+
+      let mut collectible = Vec::new();
 
       for folder in DATA_FOLDERS {
-         let keys = self.list_collectible(durable, folder, &rule).await?;
-         let count = keys.len() as u64;
-         let sizes: Vec<u64> = stream::iter(keys)
-            .map(|key| async move { Ok::<_, QuarryError>(delete_object(serving, &key).await? + delete_object(durable, &key).await?) })
+         collectible.push((folder, self.list_collectible(durable, folder, &rule).await?));
+      }
+
+      let announced = self.announce(&collectible, markers, limits).await?;
+
+      for (folder, keys) in collectible {
+         let Some(Announced { at, marked, .. }) = &announced else {
+            break;
+         };
+         let keys: Vec<String> = keys.into_iter().filter(|key| !marked.contains(&key[self.prefix.len()..])).collect();
+         let sizes: Vec<Option<u64>> = stream::iter(keys)
+            .map(|key| async move {
+               if at.elapsed() >= DELETE_LIMIT {
+                  return Ok(None);
+               }
+
+               let served = if has_one_tier { 0 } else { delete_object(serving, &key).await? };
+
+               Ok::<_, QuarryError>(Some(served + delete_object(durable, &key).await?))
+            })
             .buffer_unordered(DELETE_CONCURRENCY)
             .try_collect()
             .await?;
 
-         *get_folder_count(&mut self.record.deleted, folder) += count;
-         self.record.bytes_freed += sizes.into_iter().sum::<u64>();
+         *get_folder_count(&mut self.record.deleted, folder) += sizes.iter().flatten().count() as u64;
+         self.record.bytes_freed += sizes.into_iter().flatten().sum::<u64>();
       }
 
-      if !self.options.sweep_serving {
+      self.delete_notices(announced.as_ref().map(|announced| announced.key.as_str())).await?;
+
+      if !self.options.sweep_serving || has_one_tier {
          return Ok(());
       }
 
       for folder in DATA_FOLDERS {
-         let keys = self.list_collectible(serving, folder, &rule).await?;
+         let mut keys = self.list_collectible(serving, folder, &rule).await?;
 
+         keys.retain(|key| announced.as_ref().is_none_or(|announced| !announced.marked.contains(&key[self.prefix.len()..])));
          self.record.deleted.serving_objects += keys.len() as u64;
          self.record.bytes_freed += delete_all(serving, keys).await?;
       }
 
+      Ok(())
+   }
+
+   /// Every object that a marker younger than the grace period lists.
+   fn list_marked(&self, markers: &[Marker], limits: Limits) -> HashSet<String> {
+      let grace_millis = limits.grace_millis();
+
+      markers
+         .iter()
+         .filter(|marker| (self.age(marker.last_modified) as f64) < grace_millis)
+         .flat_map(|marker| marker.objects.iter().cloned())
+         .collect()
+   }
+
+   /// Write a notice of the objects to delete, and then read the markers again, so that a
+   /// mirror that needs one of them and this run cannot miss each other
+   /// ([`notice`](crate::gc::notice)). Returns `None` when there is nothing to delete.
+   /// `markers` are those that this run has read: a marker never changes, so only new ones
+   /// are read now.
+   async fn announce(&self, collectible: &[(&str, Vec<String>)], markers: &[Marker], limits: Limits) -> Result<Option<Announced>> {
+      let objects: Vec<String> = collectible.iter().flat_map(|(_, keys)| keys).map(|key| key[self.prefix.len()..].to_string()).collect();
+
+      if objects.is_empty() {
+         return Ok(None);
+      }
+
+      let at = Instant::now();
+      let key = write_notice(self.durable(), &self.index_id, objects, self.options.clock, self.options.random).await?;
+      let (markers, _) = self.read_markers(markers).await?;
+      let limits = markers.iter().map(|marker| marker.limits).fold(limits, Limits::max);
+
+      Ok(Some(Announced { key, at, marked: self.list_marked(&markers, limits) }))
+   }
+
+   /// Delete this run's notice, `own`, and those that collectors that stopped left behind.
+   async fn delete_notices(&self, own: Option<&str>) -> Result<()> {
+      let listing = list_all(self.durable(), &get_notices_prefix(&self.index_id), None, None).await?;
+      let is_done = |entry: &ListEntry| own == Some(entry.key.as_str()) || self.age(entry.last_modified) >= NOTICE_LIFE_MILLIS;
+      let keys = listing.entries.into_iter().filter(is_done).map(|entry| entry.key).collect();
+
+      delete_all(self.durable(), keys).await?;
       Ok(())
    }
 
@@ -830,9 +924,9 @@ impl<'a> Run<'a> {
       let listing = list_all(self.durable(), &commits_prefix, None, None).await?;
       let newest = &remaining[remaining.len() - 1];
       let settings = &newest.settings;
-      let windows = remaining.iter().map(Remaining::window_start).collect::<Result<Vec<f64>>>()?;
-      let cut = windows.iter().copied().fold(f64::INFINITY, f64::min);
-      let newest_window = windows[windows.len() - 1];
+      let cuts = remaining.iter().map(Remaining::get_cut).collect::<Result<Vec<f64>>>()?;
+      let cut = cuts.into_iter().fold(f64::INFINITY, f64::min);
+      let newest_window = newest.window_start()?;
       let handled: HashSet<&str> = newest.state.recent.iter().chain(&newest.state.future_dated).map(String::as_str).collect();
       let retention_millis = settings.change_retention_days * DAY_MILLIS as f64;
       let late_threshold = settings.lag_seconds - settings.skew_tolerance_seconds;
@@ -1042,7 +1136,8 @@ fn get_retained_epochs(log: &[LogItem], newest: &Manifest, now: i64) -> HashSet<
    let first_capped = log.len().saturating_sub(RETENTION_CAP);
    let mut retained = HashSet::from([log[log.len() - 1].epoch]);
 
-   retained.extend(newest.parent_epoch);
+   // Nothing follows the epoch that deletes an index, so its parent would stay forever.
+   retained.extend(newest.parent_epoch.filter(|_| newest.deleted_at.is_none()));
 
    for index in first_capped..log.len() - 1 {
       if ((now - log[index + 1].last_modified) as f64) < rollback_millis {
@@ -1145,8 +1240,10 @@ mod tests {
    use serde_json::{json, Value};
 
    use super::*;
+   use crate::gc::notice::list_noticed_objects;
    use crate::ids::ksuid::{generate_ksuid_at, SYSTEM_RANDOM};
    use crate::manifest::manifest::get_log_key;
+   use crate::storage::blob_store::{BlobMetadata, ByteRange, ListOptions, ListResult};
    use crate::testing::fixed_clock::FixedClock;
    use crate::testing::memory_blob_store::MemoryBlobStore;
 
@@ -1293,6 +1390,7 @@ mod tests {
             serving: &self.serving,
             clock: self.clock.as_ref(),
             random: &SYSTEM_RANDOM,
+            has_one_tier: false,
             sweep_serving,
             local_roots,
             trace_id: "t".to_string(),
@@ -1870,6 +1968,101 @@ mod tests {
       std::fs::remove_dir_all(&root).unwrap();
       assert_eq!(record.deleted.temp_files, 2);
       assert_eq!(left, vec![".tmp-young", "body.bin", "body.bin.crc"]);
+   }
+
+   /// A store in which a mirror writes a marker of some objects just after the collector
+   /// announces what it will delete.
+   struct MirrorDuringSweep<'a> {
+      inner: &'a MemoryBlobStore,
+      objects: Vec<String>,
+      notices: std::sync::Mutex<Vec<Bytes>>,
+   }
+
+   #[async_trait::async_trait]
+   impl BlobStore for MirrorDuringSweep<'_> {
+      async fn get(&self, key: &str, range: Option<ByteRange>) -> Result<Bytes> {
+         self.inner.get(key, range).await
+      }
+
+      async fn head(&self, key: &str) -> Result<Option<BlobMetadata>> {
+         self.inner.head(key).await
+      }
+
+      async fn list(&self, prefix: &str, options: ListOptions) -> Result<ListResult> {
+         self.inner.list(prefix, options).await
+      }
+
+      async fn put_if_absent(&self, key: &str, body: Bytes, crc64nvme: &str) -> Result<PutResult> {
+         let result = self.inner.put_if_absent(key, body.clone(), crc64nvme).await;
+
+         if key.contains("/sweeps/") {
+            let marker = Bytes::from(json!({ "epoch": 99, "objects": self.objects, "settings": {} }).to_string());
+
+            self.notices.lock().unwrap().push(body);
+            create_with_confirmation(self.inner, &format!("{P}gc/99-{}.json", ksuid_at(START)), marker).await?;
+         }
+         result
+      }
+
+      async fn delete(&self, key: &str) -> Result<()> {
+         self.inner.delete(key).await
+      }
+   }
+
+   #[tokio::test]
+   async fn keeps_an_object_that_a_mirror_marks_after_the_markers_were_read() {
+      let fixture = Fixture::new();
+
+      fixture.commit_series(2, MINUTE).await;
+      fixture.put_at(START - DAY, &format!("{P}segments/returns/meta.bin"), b"data".to_vec()).await;
+      fixture.put_at(START - DAY, &format!("{P}segments/orphan/meta.bin"), b"data".to_vec()).await;
+
+      let durable = MirrorDuringSweep {
+         inner: &fixture.durable,
+         objects: vec!["segments/returns/meta.bin".to_string()],
+         notices: std::sync::Mutex::default(),
+      };
+      let options = CollectOptions {
+         durable: &durable,
+         serving: &fixture.durable,
+         has_one_tier: true,
+         clock: &*fixture.clock,
+         random: &SYSTEM_RANDOM,
+         sweep_serving: false,
+         local_roots: Vec::new(),
+         trace_id: "trace".to_string(),
+         mode: "local".to_string(),
+      };
+      let record = collect(INDEX, &options).await.unwrap();
+      let notice: Value = serde_json::from_slice(&durable.notices.lock().unwrap()[0]).unwrap();
+      let keys = fixture.durable.list_keys();
+
+      assert_eq!(notice["objects"].as_array().unwrap().len(), 2, "both were to be deleted: {notice}");
+      assert!(keys.contains(&format!("{P}segments/returns/meta.bin")));
+      assert!(!keys.contains(&format!("{P}segments/orphan/meta.bin")));
+      assert_eq!(record.deleted.segments, 1);
+      assert!(!keys.iter().any(|key| key.contains("/sweeps/")), "the notice is gone with the work it announced");
+
+      // Nothing to delete, nothing to announce.
+      collect(INDEX, &options).await.unwrap();
+      assert_eq!(durable.notices.lock().unwrap().len(), 1);
+   }
+
+   #[tokio::test]
+   async fn deletes_the_notice_of_a_collector_that_crashed() {
+      let fixture = Fixture::new();
+
+      fixture.commit_series(2, MINUTE).await;
+      fixture.put(&fixture.durable, &format!("{P}sweeps/{}.json", ksuid_at(START)), b"{\"objects\":[\"segments/x/y\"]}".to_vec()).await;
+
+      assert_eq!(list_noticed_objects(&fixture.durable, INDEX, &*fixture.clock).await.unwrap().len(), 1);
+      fixture.run(false).await;
+      assert!(fixture.durable.list_keys().iter().any(|key| key.contains("/sweeps/")), "it can still be at work");
+
+      fixture.clock.advance(HOUR);
+      assert!(list_noticed_objects(&fixture.durable, INDEX, &*fixture.clock).await.unwrap().is_empty());
+      fixture.run(false).await;
+      assert!(!fixture.durable.list_keys().iter().any(|key| key.contains("/sweeps/")));
    }
 
    #[tokio::test]

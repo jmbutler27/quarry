@@ -4,6 +4,7 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::build::quarantine::Rejection;
 use crate::build::settings::IndexSettings;
 use crate::errors::{QuarryError, Result};
 use crate::ids::ksuid::{get_ksuid_timestamp_seconds, get_maximum_ksuid};
@@ -22,6 +23,70 @@ pub struct StateObject {
    pub rebuild_floor: Option<String>,
    #[serde(default, skip_serializing_if = "Option::is_none")]
    pub settings_through: Option<String>,
+
+   /// When the index was last deleted, in milliseconds since the Unix epoch. Unlike the
+   /// manifest's, it stays when a replace creates the index again, because a transaction that
+   /// began before the delete can be committed long after that.
+   #[serde(default, skip_serializing_if = "Option::is_none")]
+   pub deleted_at: Option<i64>,
+
+   /// The transactions that this epoch and those before it rejected. Absent in an epoch of
+   /// a builder that does not know the list, after which the next one starts a new list.
+   #[serde(default, skip_serializing_if = "Option::is_none")]
+   pub rejections: Option<RejectionList>,
+}
+
+/// The most rejected transactions that a state object lists.
+pub const MAX_LISTED_REJECTIONS: usize = 1_000;
+
+/// One rejected transaction, as its quarantine report has it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RejectedTransaction {
+   pub commit: String,
+
+   /// The epoch whose build rejected it.
+   pub epoch: u64,
+   pub reason: String,
+   pub file: String,
+   pub line: Option<u64>,
+
+   /// When, in milliseconds since the Unix epoch, by the builder's clock.
+   pub rejected_at: i64,
+}
+
+/// Rejected transactions, by ascending epoch.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RejectionList {
+   /// The first epoch since which the list has every rejection.
+   pub from: u64,
+   pub list: Vec<RejectedTransaction>,
+}
+
+impl RejectionList {
+   /// The list of an epoch, from its parent's: what the epoch rejected is added, and what is
+   /// older than `keep_millis` or past the limit goes.
+   pub fn advance(parent: Option<&RejectionList>, epoch: u64, rejections: &[Rejection], now: i64, keep_millis: i64) -> RejectionList {
+      let mut next = parent.cloned().unwrap_or(RejectionList { from: epoch, list: Vec::new() });
+
+      next.list.extend(rejections.iter().map(|rejection| RejectedTransaction {
+         commit: rejection.commit.clone(),
+         epoch,
+         reason: rejection.reason.clone(),
+         file: rejection.file.clone(),
+         line: rejection.line,
+         rejected_at: now,
+      }));
+
+      let excess = next.list.len().saturating_sub(MAX_LISTED_REJECTIONS);
+      let old = next.list.iter().take_while(|rejected| now - rejected.rejected_at > keep_millis).count();
+
+      if let Some(last) = next.list.drain(..excess.max(old)).next_back() {
+         next.from = last.epoch + 1;
+      }
+      next
+   }
 }
 
 impl StateObject {
@@ -187,6 +252,26 @@ mod tests {
       assert!(next.is_remembered(&fast));
       assert!(!next.is_remembered(&old));
       assert!(!next.is_settings_ordered(&new));
+   }
+
+   #[test]
+   fn lists_rejections_since_the_epoch_that_it_is_complete_from() {
+      let reject = |count: usize| -> Vec<Rejection> { (0..count).map(|index| Rejection::new(format!("c{index}"), "f", "bad")).collect() };
+      let epochs = |list: &RejectionList| list.list.iter().map(|rejected| rejected.epoch).collect::<Vec<_>>();
+
+      // An index whose earlier epochs have no list is complete only from here.
+      let first = RejectionList::advance(None, 7, &reject(1), 1_000, 100);
+      let second = RejectionList::advance(Some(&first), 8, &reject(2), 1_050, 100);
+
+      assert_eq!((second.from, epochs(&second)), (7, vec![7, 8, 8]));
+
+      let third = RejectionList::advance(Some(&second), 9, &[], 1_101, 100);
+
+      assert_eq!((third.from, epochs(&third)), (8, vec![8, 8]), "epoch 7's is too old");
+
+      let full = RejectionList::advance(Some(&third), 10, &reject(MAX_LISTED_REJECTIONS - 1), 1_102, 100);
+
+      assert_eq!((full.from, full.list.len()), (9, MAX_LISTED_REJECTIONS), "one of epoch 8's two did not fit");
    }
 
    #[test]

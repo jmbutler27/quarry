@@ -14,23 +14,31 @@ use serde_json::{Map, Number, Value};
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
-use crate::build::log::{get_commit_record_key, get_index_prefix, get_log_prefix, list_all};
+use crate::build::log::{get_commit_record_key, get_index_prefix, get_log_prefix, list_all, list_commit_records, write_log_entry};
 use crate::build::quarantine::{get_report_prefix, parse_report, QuarantineReport};
 use crate::build::settings::{apply_settings_change, get_effective_settings, IndexSettings, DEFAULT_SETTINGS};
-use crate::build::state::{get_window_start, is_in_window, parse_state, StateObject};
+use crate::build::state::{
+   get_listing_start_after, get_window_start, is_in_window, parse_state, serialize_state, RejectedTransaction, RejectionList, StateObject,
+};
 use crate::clock::{Clock, SystemClock};
 use crate::errors::{QuarryError, Result};
 use crate::formats::crc64nvme::crc64nvme_base64;
 use crate::formats::document_store::gzip;
-use crate::ids::ksuid::{generate_ksuid_at, is_ksuid, Ksuid, RandomSource, SystemRandom};
-use crate::manifest::manifest::{get_epoch_from_log_key, get_log_key, parse_manifest, EpochKind, Manifest};
+use crate::ids::ksuid::{generate_ksuid_at, get_maximum_ksuid, is_ksuid, Ksuid, RandomSource, SystemRandom};
+use crate::manifest::manifest::{
+   compute_stats, format_created_at, get_epoch_from_log_key, get_log_key, parse_manifest, serialize_manifest, EpochKind, Manifest,
+   MANIFEST_FORMAT_VERSION,
+};
+use crate::manifest::segment_entry::ObjectRecord;
 use crate::producer::format::{
    encode_commit_record, encode_delete, encode_operation_line, encode_upsert, get_part_name, get_parts_folder, get_shared_part_name,
    parse_commit_record, parse_operation, validate_delete_where, CommitAnalysis, CommitKind, CommitRecord, DeleteWhere, Document, Filter,
    Operation, PartEntry, TransactionIds, FORMAT_VERSION, MAX_PARTS, MAX_PART_BYTES, MAX_VERSION, PLAIN_FORMAT_VERSION,
 };
 use crate::schema::index_schema::{get_schema_hash, parse_index_schema, IndexSchema};
-use crate::storage::blob_store::{BlobStore, PutResult};
+use crate::servers::status::{list_servers, ServerStatus};
+use crate::servers::warm_list::{get_warm_list, put_warm_list, WarmIndex, WarmList};
+use crate::storage::blob_store::{BlobStore, ListOptions, PutResult};
 use crate::storage::create_with_confirmation::create_with_confirmation;
 use crate::storage::keys::assert_valid_index_id;
 use crate::synonyms::compile::{is_synonym_set_hash, store_synonym_set};
@@ -44,6 +52,9 @@ const MAX_RETRY_DELAY: Duration = Duration::from_secs(5);
 
 /// Writer records that `commit_shared` reads at once.
 const WRITER_READ_CONCURRENCY: usize = 16;
+
+/// How often a delete starts again because a builder committed an epoch first.
+const DELETE_ATTEMPTS: usize = 10;
 
 /// The object in a shared transaction's parts folder that its writers and its commit
 /// read (docs/producers.md#shared-transactions).
@@ -60,6 +71,46 @@ pub enum Status {
 
    /// The builder rejected the whole transaction.
    Rejected { report: QuarantineReport },
+}
+
+/// Where an index stands ([`Producer::index_status`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IndexStatus {
+   pub index: String,
+   pub state: IndexState,
+
+   /// The newest epoch, and when it was committed.
+   pub epoch: Option<u64>,
+   pub committed_at: Option<String>,
+
+   /// Each transaction that is visible in storage and whose commit ID is at or before this
+   /// one is applied or rejected.
+   pub applied_through: Option<String>,
+   pub pending: PendingTransactions,
+
+   /// The transactions that the epochs after `rejected_after` rejected, oldest first.
+   pub rejected: Vec<RejectedTransaction>,
+
+   /// Whether `rejected` has every one of them. When it does not, the quarantine reports do.
+   pub is_rejected_complete: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum IndexState {
+   Missing,
+   Live,
+   Deleted,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PendingTransactions {
+   pub transactions: usize,
+
+   /// The commit ID of the first one.
+   pub oldest: Option<String>,
 }
 
 /// Writes transactions for indexes in one durable store.
@@ -81,6 +132,10 @@ struct Epoch {
 impl Epoch {
    fn settings(&self) -> IndexSettings {
       get_effective_settings(self.manifest.settings.as_ref())
+   }
+
+   fn is_deleted(&self) -> bool {
+      self.manifest.deleted_at.is_some()
    }
 
    /// Whether a commit record is still pending against this epoch: in its window and
@@ -296,8 +351,8 @@ impl Producer {
    pub async fn begin(&self, index_id: &str) -> Result<Transaction> {
       assert_valid_index_id(index_id)?;
 
-      let Some(live) = self.read_live_epoch(index_id).await? else {
-         return Err(invalid(format!("index {index_id} does not exist yet; a replace creates it")));
+      let Some(live) = self.read_live_epoch(index_id).await?.filter(|live| !live.is_deleted()) else {
+         return Err(invalid(format!("index {index_id} does not exist; a replace creates it")));
       };
       let setup = TransactionSetup {
          live_settings: live.settings(),
@@ -319,8 +374,8 @@ impl Producer {
       let live = self.read_live_epoch(index_id).await?;
       let live_settings = live.as_ref().map_or(DEFAULT_SETTINGS, Epoch::settings);
 
-      let setup = match (schema, live) {
-         (None, None) => return Err(invalid(format!("index {index_id} does not exist yet, so its replace needs a schema"))),
+      let setup = match (schema, live.filter(|live| !live.is_deleted())) {
+         (None, None) => return Err(invalid(format!("index {index_id} does not exist, so its replace needs a schema"))),
          (None, Some(live)) => TransactionSetup {
             live_settings,
             schema_hash: live.manifest.schema_hash,
@@ -385,6 +440,55 @@ impl Producer {
       Ok(hash)
    }
 
+   /// Report where an index stands: its newest epoch, how far transactions are applied, and
+   /// which ones were rejected in the epochs after `rejected_after`, the `epoch` of the
+   /// caller's last status, or in every listed epoch without it (docs/producers.md#index-status).
+   pub async fn index_status(&self, index_id: &str, rejected_after: Option<u64>) -> Result<IndexStatus> {
+      assert_valid_index_id(index_id)?;
+
+      let live = self.read_live_epoch(index_id).await?;
+      let window = live.as_ref().and_then(|live| get_window_start(&live.state, &live.settings()));
+      let before_window = get_listing_start_after(window);
+      let commits = list_commit_records(self.store.as_ref(), index_id, before_window.as_deref()).await?;
+      let is_pending = |name: &String| live.as_ref().is_none_or(|live| live.is_pending(name));
+      let pending: Vec<String> = commits.into_iter().map(|commit| commit.name).filter(is_pending).collect();
+      let pending = PendingTransactions { transactions: pending.len(), oldest: pending.first().cloned() };
+
+      let Some(live) = live else {
+         return Ok(IndexStatus {
+            index: index_id.to_string(),
+            state: IndexState::Missing,
+            epoch: None,
+            committed_at: None,
+            applied_through: None,
+            pending,
+            rejected: Vec::new(),
+            is_rejected_complete: true,
+         });
+      };
+
+      // A commit record can come late, with a name before the watermark. So the watermark
+      // tells how far transactions are applied only when none is pending before it.
+      let applied_through = match &pending.oldest {
+         Some(oldest) => live.state.recent.iter().rfind(|name| *name < oldest).cloned().or(before_window),
+         None => live.state.watermark.clone(),
+      };
+      let after = rejected_after.unwrap_or(0);
+      let state = if live.is_deleted() { IndexState::Deleted } else { IndexState::Live };
+      let listed = live.state.rejections.unwrap_or(RejectionList { from: live.number + 1, list: Vec::new() });
+
+      Ok(IndexStatus {
+         index: index_id.to_string(),
+         state,
+         epoch: Some(live.number),
+         committed_at: Some(live.manifest.created_at),
+         applied_through,
+         pending,
+         is_rejected_complete: listed.from <= after + 1,
+         rejected: listed.list.into_iter().filter(|rejected| rejected.epoch > after).collect(),
+      })
+   }
+
    async fn find_report(&self, index_id: &str, commit: &str, epoch: &Epoch) -> Result<Option<QuarantineReport>> {
       let listing = list_all(self.store.as_ref(), &get_report_prefix(index_id, commit), None, None).await?;
 
@@ -397,6 +501,107 @@ impl Producer {
       }
 
       Ok(None)
+   }
+
+   /// Delete an index, by committing an epoch with nothing in it. Returns that epoch, or the
+   /// newest one when the index is deleted already, or `None` when storage has nothing of the
+   /// index (docs/producers.md#deleting-an-index).
+   ///
+   /// No files are removed here: a builder that runs now, or that was paused, could then
+   /// commit an epoch whose objects are gone. It loses to this epoch instead. No claim is
+   /// taken either, because a builder that holds one must not hold up a delete.
+   pub async fn delete_index(&self, index_id: &str) -> Result<Option<u64>> {
+      assert_valid_index_id(index_id)?;
+
+      for _ in 0..DELETE_ATTEMPTS {
+         let live = self.read_live_epoch(index_id).await?;
+         let number = live.as_ref().map_or(0, |live| live.number);
+
+         if live.as_ref().is_some_and(Epoch::is_deleted) {
+            return Ok(Some(number));
+         }
+
+         // A first load that is under way would create the index after its delete.
+         if live.is_none() && !self.has_changes(index_id).await? {
+            return Ok(None);
+         }
+
+         if self.commit_deletion(index_id, live.as_ref()).await? {
+            return Ok(Some(number + 1));
+         }
+      }
+
+      Err(QuarryError::Other(format!("builders committed epochs of {index_id} faster than it could be deleted; try again")))
+   }
+
+   /// Whether storage has a commit record or a part of the index.
+   async fn has_changes(&self, index_id: &str) -> Result<bool> {
+      let options = ListOptions { limit: Some(1), ..ListOptions::default() };
+
+      Ok(!self.store.list(&format!("changes/{index_id}/"), options).await?.entries.is_empty())
+   }
+
+   /// Returns false when another writer committed the next epoch first.
+   async fn commit_deletion(&self, index_id: &str, live: Option<&Epoch>) -> Result<bool> {
+      let epoch = live.map_or(0, |live| live.number) + 1;
+      let now = self.clock.now();
+      let schema = parse_index_schema(serde_json::json!({ "fields": {} }))?;
+      let name = generate_ksuid_at(now, self.random.as_ref())?;
+
+      // A builder that does not know `deletedAt` still rejects each replace that was
+      // committed before this second. The last replace is no floor: names of one second are
+      // in no order, so it could stop a replace that creates the index again.
+      let floor = get_maximum_ksuid(now / 1000 - 1).into_string();
+      let state = Bytes::from(serialize_state(&StateObject {
+         rebuild_floor: Some(floor),
+         deleted_at: Some(now),
+         ..live.map(|live| live.state.clone()).unwrap_or_default()
+      }));
+      let state_key = format!("state/{name}.json");
+      let record = ObjectRecord { bytes: state.len() as u64, crc64nvme: crc64nvme_base64(&state) };
+      let manifest = Manifest {
+         format_version: MANIFEST_FORMAT_VERSION,
+         index: index_id.to_string(),
+         epoch,
+         parent_epoch: live.map(|live| live.number),
+         kind: EpochKind::Advance,
+         created_at: format_created_at(now)?,
+         builder: format!("delete-{name}"),
+         schema_hash: get_schema_hash(&schema),
+         schema,
+         settings: live.and_then(|live| live.manifest.settings.clone()),
+         term_key_salt: 0,
+         state: state_key.clone(),
+         analysis: None,
+         synonyms: None,
+         stats: compute_stats(&[], None),
+         deletes: None,
+         segments: Vec::new(),
+         tombstones: None,
+         objects: [(state_key.clone(), record)].into_iter().collect(),
+         shared_dictionary: None,
+         deleted_at: Some(now),
+      };
+
+      create_with_confirmation(self.store.as_ref(), &format!("{}{state_key}", get_index_prefix(index_id)), state).await?;
+      write_log_entry(self.store.as_ref(), index_id, manifest.epoch, Bytes::from(serialize_manifest(&manifest)?)).await
+   }
+
+   /// Tell the search servers that follow a list which indexes to hold, most wanted first.
+   /// Returns the name of the list's new version (docs/server.md#the-warm-list).
+   pub async fn put_warm_list(&self, list: &str, indexes: &[WarmIndex]) -> Result<String> {
+      put_warm_list(self.store.as_ref(), self.clock.as_ref(), self.random.as_ref(), list, indexes).await
+   }
+
+   /// The newest version of a list, or `None` when there is none.
+   pub async fn get_warm_list(&self, list: &str) -> Result<Option<WarmList>> {
+      get_warm_list(self.store.as_ref(), list).await
+   }
+
+   /// What each search server that follows a list has on its disk, without the servers that
+   /// are gone (docs/server.md#the-server-status).
+   pub async fn list_servers(&self, list: &str) -> Result<Vec<ServerStatus>> {
+      list_servers(self.store.as_ref(), self.clock.as_ref(), list).await
    }
 
    /// Report what became of a committed transaction. It reads the live manifest and its

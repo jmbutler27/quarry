@@ -1,7 +1,7 @@
 'use strict';
 
 const assert = require('node:assert/strict'),
-      { mkdtemp, rm } = require('node:fs/promises'),
+      { mkdir, mkdtemp, readFile, rm, utimes, writeFile } = require('node:fs/promises'),
       os = require('node:os'),
       path = require('node:path'),
       { after, before, test } = require('node:test'),
@@ -194,6 +194,107 @@ test('commits changes to the index, and maintains it', async () => {
    assert.equal(collection.mode, 'local');
 });
 
+test('tells where an index stands, and what was rejected', async () => {
+   const missing = await quarry.indexStatus('standing');
+
+   assert.deepEqual([ missing.state, missing.epoch, missing.pending ], [ 'missing', null, { transactions: 0, oldest: null } ]);
+
+   const replace = await quarry.beginReplace('standing', { schema: SCHEMA });
+
+   await replace.upsert(makeDocument('one', 'Harbor', [ 'news' ]));
+   await replace.commit();
+   await quarry.build('standing');
+
+   const { epoch } = await quarry.indexStatus('standing'),
+         broken = await quarry.begin('standing');
+
+   await broken.upsert(makeDocument('two', 'Ferry', [ 'news' ]));
+
+   const commit = await broken.commit();
+
+   assert.deepEqual((await quarry.indexStatus('standing')).pending, { transactions: 1, oldest: commit });
+
+   // The transaction's part is lost, so it cannot apply.
+   const changes = path.join(dataDirectory, 'durable/changes/standing'),
+         { begin } = JSON.parse(await readFile(path.join(changes, `commits/${commit}.json`), 'utf-8'));
+
+   await rm(path.join(changes, 'parts', begin), { recursive: true });
+   await quarry.build('standing');
+
+   const status = await quarry.indexStatus('standing', { rejectedAfter: epoch });
+
+   assert.equal(status.state, 'live');
+   assert.equal(status.epoch, epoch + 1);
+   assert.ok(status.appliedThrough >= commit, 'two commits of one second can be in either order');
+   assert.equal(status.isRejectedComplete, true);
+   assert.deepEqual(status.rejected.map((one) => { return [ one.commit, one.epoch, one.reason ]; }), [ [ commit, epoch + 1, 'part is missing' ] ]);
+   assert.deepEqual((await quarry.indexStatus('standing', { rejectedAfter: status.epoch })).rejected, []);
+   await assert.rejects(quarry.indexStatus('standing', { rejectedAfter: -1 }), hasCode('InvalidArg'));
+});
+
+test('deletes an index, which a later replace creates again', async () => {
+   const load = async (id) => {
+      const replace = await quarry.beginReplace('gone', { schema: SCHEMA });
+
+      await replace.upsert(makeDocument(id, 'Harbor', [ 'news' ]));
+      await replace.commit();
+      await quarry.build('gone');
+   };
+
+   assert.deepEqual(await quarry.deleteIndex('gone'), { epoch: null });
+   await load('one');
+   assert.deepEqual(await quarry.deleteIndex('gone'), { epoch: 2 });
+   assert.deepEqual(await quarry.deleteIndex('gone'), { epoch: 2 });
+   assert.equal((await quarry.indexStatus('gone')).state, 'deleted');
+   await assert.rejects(quarry.begin('gone'), hasCode('InvalidRequest'));
+
+   const search = async () => {
+      const reader = await open({ dataDirectory, cacheMb: 16 });
+
+      return reader.search({ index: 'gone', tokens: { exact: [ 'harbor' ] } });
+   };
+
+   await assert.rejects(search(), hasCode('NotFound'));
+   await load('two');
+   assert.deepEqual((await search()).hits.map((hit) => { return hit.id; }), [ 'two' ]);
+});
+
+test('writes a warm list for search servers, and reads it back', async () => {
+   assert.equal(await quarry.getWarmList('main'), null);
+
+   const first = await quarry.putWarmList('main', [ { index: INDEX } ]),
+         indexes = [ { index: 'new' }, { index: INDEX, objects: 'vectors' } ],
+         second = await quarry.putWarmList('main', indexes);
+
+   assert.ok(second > first, 'a later version sorts after an earlier one');
+   assert.deepEqual(await quarry.getWarmList('main'), { version: second, indexes });
+   await assert.rejects(quarry.putWarmList('main', [ { index: INDEX }, { index: INDEX } ]), hasCode('InvalidRequest'));
+   await assert.rejects(quarry.putWarmList('a/b', []), hasCode('InvalidRequest'));
+   await assert.rejects(quarry.putWarmList('main', [ { name: INDEX } ]), hasCode('InvalidRequest'));
+});
+
+test('lists the search servers of a warm list, without those that are gone', async () => {
+   const folder = path.join(dataDirectory, 'durable/servers/status/main'),
+         makeStatus = (server) => {
+            return {
+               format: 1, server, version: '0.0.0', list: 'main', warmList: null, hasWarmList: false, warmListError: null, startedAt: 1,
+               disk: { bytes: 1, maxBytes: 2 }, indexes: { [INDEX]: { local: 1, served: null, newest: 2, copying: 2 } },
+            };
+         };
+
+   assert.deepEqual(await quarry.listServers('main'), []);
+
+   for (const server of [ 'alive', 'gone' ]) {
+      await mkdir(path.join(folder, server), { recursive: true });
+      await writeFile(path.join(folder, server, '000000000004.json'), JSON.stringify(makeStatus(server)));
+   }
+
+   const old = new Date(Date.now() - 600_000);
+
+   await utimes(path.join(folder, 'gone', '000000000004.json'), old, old);
+   assert.deepEqual(await quarry.listServers('main'), [ makeStatus('alive') ]);
+});
+
 test('copies the objects of an index to a local replica, at open and on request', async () => {
    const replicaDirectory = await mkdtemp(path.join(os.tmpdir(), 'quarry-node-replica-'));
 
@@ -217,8 +318,11 @@ test('copies the objects of an index to a local replica, at open and on request'
       await assert.rejects(open({ dataDirectory, replicaDirectory }), hasCode('InvalidArg'));
       await assert.rejects(warmed.warm([ INDEX ], { objects: 'most' }), hasCode('InvalidArg'));
 
-      // An index that is warm no more keeps no copy, and its searches still answer.
-      for (let tries = 0; tries < 100 && (await warmed.stats()).replica.pendingObjects > 0; tries += 1) {
+      // An index that is warm no more keeps no copy, and its searches still answer. A copy
+      // that runs during the release would end as an ordinary copy, and a search starts some
+      // in the background, so wait until none has come for a while.
+      for (let tries = 0, quiet = 0; tries < 200 && quiet < 10; tries += 1) {
+         quiet = (await warmed.stats()).replica.pendingObjects > 0 ? 0 : quiet + 1;
          await delay(50);
       }
 

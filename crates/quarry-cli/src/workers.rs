@@ -3,10 +3,9 @@
 //! (docs/builder.md#rebuild-modes).
 
 use async_trait::async_trait;
-use futures::stream::{self, TryStreamExt};
-use quarry::build::builder::BuilderHost;
+use quarry::build::builder::{BuilderHost, TaskRun};
 use quarry::build::rebuild_job::RebuildTask;
-use quarry::errors::{QuarryError, Result};
+use quarry::errors::QuarryError;
 
 use crate::{BuildArgs, StorageArgs};
 
@@ -19,13 +18,19 @@ pub struct WorkerHost {
 pub fn child_arguments(storage: &StorageArgs, build: &BuildArgs) -> Vec<String> {
    let mut arguments = vec!["--data".to_string(), storage.data.to_string_lossy().into_owned()];
 
-   if let (Some(durable), Some(serving)) = (&storage.durable_bucket, &storage.serving_bucket) {
-      arguments.extend(["--durable-bucket".to_string(), durable.clone(), "--serving-bucket".to_string(), serving.clone()]);
+   if let Some(durable) = &storage.durable_bucket {
+      arguments.extend(["--durable-bucket".to_string(), durable.clone()]);
+      arguments.extend(storage.serving_bucket.iter().flat_map(|serving| ["--serving-bucket".to_string(), serving.clone()]));
+      arguments.extend(storage.one_bucket.then(|| "--one-bucket".to_string()));
       arguments.extend(["--allow-bucket".to_string(), storage.allowed_buckets.join(",")]);
    }
 
    if let Some(units) = build.max_segment_units {
       arguments.extend(["--max-segment-units".to_string(), units.to_string()]);
+   }
+
+   if let Some(mb) = build.max_segment_mb {
+      arguments.extend(["--max-segment-mb".to_string(), mb.to_string()]);
    }
 
    arguments
@@ -36,22 +41,8 @@ impl WorkerHost {
       WorkerHost { arguments, workers }
    }
 
-   async fn run_one(&self, task: &RebuildTask) -> Result<()> {
-      let program = std::env::current_exe().map_err(QuarryError::other)?;
-      let encoded = serde_json::to_string(task).map_err(QuarryError::other)?;
-      let status = tokio::process::Command::new(program)
-         .args(&self.arguments)
-         .arg("rebuild-task")
-         .arg(&encoded)
-         .status()
-         .await
-         .map_err(QuarryError::other)?;
-
-      if !status.success() {
-         return Err(QuarryError::Other(format!("rebuild task failed: {encoded}")));
-      }
-
-      Ok(())
+   async fn run_child(&self, encoded: &str) -> std::io::Result<std::process::ExitStatus> {
+      tokio::process::Command::new(std::env::current_exe()?).args(&self.arguments).arg("rebuild-task").arg(encoded).status().await
    }
 }
 
@@ -61,8 +52,24 @@ impl BuilderHost for WorkerHost {
       true
    }
 
-   async fn run_rebuild_tasks(&self, tasks: &[RebuildTask]) -> Option<Result<()>> {
-      Some(stream::iter(tasks.iter().map(Ok)).try_for_each_concurrent(self.workers, |task| self.run_one(task)).await)
+   fn count_task_workers(&self) -> usize {
+      self.workers
+   }
+
+   async fn run_rebuild_task(&self, task: &RebuildTask) -> TaskRun {
+      let encoded = match serde_json::to_string(task) {
+         Ok(encoded) => encoded,
+         Err(err) => return TaskRun::Unknown(QuarryError::other(err)),
+      };
+
+      match self.run_child(&encoded).await {
+         Ok(status) if status.success() => TaskRun::Done,
+         Ok(status) => {
+            eprintln!("rebuild task failed with {status}: {encoded}");
+            TaskRun::Failed
+         }
+         Err(err) => TaskRun::Unknown(QuarryError::other(err)),
+      }
    }
 }
 
@@ -77,12 +84,14 @@ mod tests {
          data: "/data".into(),
          durable_bucket: Some("dev-durable".to_string()),
          serving_bucket: Some("dev-serving".to_string()),
+         one_bucket: false,
          allowed_buckets: vec!["dev-durable".to_string(), "dev-serving".to_string()],
       };
       let build = BuildArgs {
          rebuild_mode: ModeArg::Parallel,
          rebuild_budget_seconds: 600,
          max_segment_units: Some(1000),
+         max_segment_mb: Some(512),
          rebuild_workers: Some(4),
       };
 
@@ -98,8 +107,30 @@ mod tests {
             "--allow-bucket",
             "dev-durable,dev-serving",
             "--max-segment-units",
-            "1000"
+            "1000",
+            "--max-segment-mb",
+            "512"
          ]
       );
+   }
+
+   #[test]
+   fn passes_the_one_bucket_option_to_children() {
+      let storage = StorageArgs {
+         data: "data".into(),
+         durable_bucket: Some("dev".to_string()),
+         serving_bucket: None,
+         one_bucket: true,
+         allowed_buckets: vec!["dev".to_string()],
+      };
+      let build = BuildArgs {
+         rebuild_mode: ModeArg::Parallel,
+         rebuild_budget_seconds: 600,
+         max_segment_units: None,
+         max_segment_mb: None,
+         rebuild_workers: Some(2),
+      };
+
+      assert_eq!(child_arguments(&storage, &build), ["--data", "data", "--durable-bucket", "dev", "--one-bucket", "--allow-bucket", "dev"]);
    }
 }

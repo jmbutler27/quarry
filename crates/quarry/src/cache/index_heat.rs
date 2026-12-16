@@ -91,11 +91,25 @@ impl IndexHeat {
       state.hot = hot;
    }
 
+   /// Start an index's count again from zero.
+   pub fn forget(&self, index: &str) {
+      let mut state = self.lock();
+
+      state.counts.remove(index);
+      state.hot.remove(index);
+   }
+
    /// The index's decayed query count now.
    pub fn get_weight(&self, index: &str) -> f64 {
       let now = self.clock.now();
 
       self.lock().counts.get(index).map_or(0.0, |count| self.decay(*count, now))
+   }
+
+   /// When the index was last queried, in milliseconds since the Unix epoch, or `None` when
+   /// it never was.
+   pub fn get_last_query(&self, index: &str) -> Option<i64> {
+      self.lock().counts.get(index).map(|count| count.at)
    }
 
    pub fn is_hot(&self, index: &str) -> bool {
@@ -144,5 +158,9 @@ mod tests {
       heat.record("c");
       assert!((heat.get_weight("a") - 0.75).abs() < 1e-9);
       assert!(heat.is_hot("c") && heat.is_hot("a") && !heat.is_hot("b"));
+
+      assert_eq!((heat.get_last_query("c"), heat.get_last_query("d")), (Some(2000), None));
+      heat.forget("c");
+      assert_eq!((heat.get_weight("c"), heat.get_last_query("c"), heat.is_hot("c")), (0.0, None, false));
    }
 }

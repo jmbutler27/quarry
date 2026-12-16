@@ -1,41 +1,28 @@
 //! Opens what one `Quarry` shares for its lifetime: the two storage tiers, as the other
 //! hosts open them (docs/run-modes.md), and the engine and producer over them.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use aws_sdk_s3::config::ResponseChecksumValidation;
+use quarry::build::log::get_index_prefix;
 use quarry::cache::index_heat::IndexHeat;
+use quarry::cache::warm_objects::WarmObjects;
 use quarry::engine::{Engine, EngineOptions, GcOptions};
-use quarry::manifest::segment_entry::ObjectRole;
 use quarry::producer::producer::Producer;
 use quarry::storage::blob_store::BlobStore;
-use quarry::storage::disk_cache::{DiskCache, DiskCacheOptions, DEFAULT_MAX_OBJECT_BYTES};
+use quarry::storage::disk_cache::{DiskCache, DiskCacheOptions};
 use quarry::storage::express_store::ExpressStore;
 use quarry::storage::fs_blob_store::FsBlobStore;
-use quarry::storage::replica_store::{ReplicaOptions, ReplicaStore};
+use quarry::storage::replica_store::{ReplicaOptions, ReplicaStore, DEFAULT_MIN_QUERIES, DEFAULT_STREAMS};
 use quarry::storage::s3_blob_store::S3BlobStore;
+use quarry::storage::s3_client::make_s3_client;
 use serde::Deserialize;
 
 use crate::outcome::{invalid_arg, Failure};
 
 const MIB: u64 = 1024 * 1024;
 const DEFAULT_MAX_SOCKETS: usize = 64;
-const DEFAULT_REPLICA_STREAMS: usize = 4;
-
-/// With `hotIndexes`, the decayed query count an index needs before the replica copies
-/// its objects, as the Lambda query host's `REPLICA_MIN_QUERIES`.
-const DEFAULT_REPLICA_MIN_QUERIES: f64 = 4.0;
-
-/// Bytes per ranged read while copying a matrix, as the Lambda query host uses.
-const REPLICA_CHUNK_BYTES: u64 = 8 * 1024 * 1024;
-
-/// The vector objects to copy, the signatures and row maps that every probe scans first.
-fn list_replica_suffixes() -> Vec<String> {
-   ["/binary.bin", "/rowmap.bin", "/i8.bin"].iter().map(|suffix| suffix.to_string()).collect()
-}
-
 /// `QuarryOptions` in `index.d.ts`.
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -58,35 +45,10 @@ pub struct Options {
    compress_parts: Option<bool>,
 }
 
-/// Which objects of a warm index to copy: `WarmObjects` in `index.d.ts`.
-#[derive(Deserialize, Clone, Copy, Default, PartialEq, Eq, Debug)]
-#[serde(rename_all = "camelCase")]
-pub enum WarmObjects {
-   /// Every object a query may read.
-   #[default]
-   All,
-
-   /// The small objects that every query reads, and the vector objects, which are the
-   /// only reads that the memory cache never keeps.
-   Vectors,
-
-   /// Nothing: the index is warm no more, and the copies that `warm` pinned are removed.
-   None,
-}
-
-impl WarmObjects {
-   pub fn list_roles(self) -> Option<&'static [ObjectRole]> {
-      match self {
-         WarmObjects::All => None,
-         WarmObjects::Vectors => Some(&[ObjectRole::Small, ObjectRole::VectorSignatures, ObjectRole::VectorRows]),
-         WarmObjects::None => Some(&[]),
-      }
-   }
-}
-
 struct Tiers {
    durable: Arc<dyn BlobStore>,
    serving: Arc<dyn BlobStore>,
+   has_one_tier: bool,
 
    /// What a collection run cleans up and names itself: `GcOptions`' `local_roots` and `mode`.
    local_roots: Vec<PathBuf>,
@@ -120,25 +82,18 @@ impl Opened {
       let Some(replica) = self.replica.clone() else {
          return 0;
       };
-      let prefixes: Vec<String> = indexes.iter().map(|index| format!("indexes/{index}/")).collect();
 
       // An index that is warm no more may be gone, so it is not listed.
       if objects == WarmObjects::None {
-         indexes.iter().for_each(|index| {
-            self.lock_warmed().remove(index);
-         });
-         replica.reseed(&prefixes, []);
+         let mut warmed = self.lock_warmed();
+
+         // All copies, because one that was made while a call changed what to keep has no pin.
+         for index in indexes {
+            warmed.remove(index);
+            replica.retain_index(index, &HashSet::new());
+         }
          return 0;
       }
-
-      let _seeding = crate::after::Seeding::begin();
-      let (listed, failures) = self.engine.list_warm_objects(indexes, objects.list_roles()).await;
-
-      for failure in failures {
-         eprintln!("{failure}");
-      }
-
-      let count = listed.len();
 
       {
          let mut warmed = self.lock_warmed();
@@ -150,7 +105,39 @@ impl Opened {
          }
       }
 
-      replica.reseed(&prefixes, listed);
+      self.copy_warm(&replica, indexes, objects).await
+   }
+
+   /// Copy the objects of a warm index again, for a new epoch. Does nothing when the index was
+   /// released in the meantime.
+   pub async fn warm_again(&self, index: &str, objects: WarmObjects) {
+      if let Some(replica) = self.replica.clone().filter(|_| self.is_warm(index)) {
+         self.copy_warm(&replica, &[index.to_string()], objects).await;
+      }
+   }
+
+   fn is_warm(&self, index: &str) -> bool {
+      self.lock_warmed().contains_key(index)
+   }
+
+   async fn copy_warm(&self, replica: &ReplicaStore, indexes: &[String], objects: WarmObjects) -> usize {
+      let _seeding = crate::after::Seeding::begin();
+      let (listed, failures) = self.engine.list_warm_objects(indexes, objects.list_roles()).await;
+
+      for failure in failures {
+         eprintln!("{failure}");
+      }
+
+      let count = listed.len();
+
+      // An index can be released while its objects are listed, and must then stay so. The lock
+      // lasts until the copies are asked for, or a release could come between.
+      let warmed = self.lock_warmed();
+      let released: Vec<String> =
+         indexes.iter().filter(|index| !warmed.contains_key(*index)).map(|index| get_index_prefix(index)).collect();
+      let kept = listed.into_iter().filter(|(key, _)| !released.iter().any(|prefix| key.starts_with(prefix)));
+
+      replica.reseed(indexes, kept);
       count
    }
 
@@ -190,19 +177,10 @@ fn open_local(data: &Path) -> Tiers {
    Tiers {
       durable: Arc::new(FsBlobStore::new(&durable_root)),
       serving: Arc::new(FsBlobStore::new(&serving_root)),
+      has_one_tier: false,
       local_roots: vec![durable_root, serving_root],
       mode: "local",
    }
-}
-
-/// Makes an S3 client. Every engine object carries its own integrity checks, so
-/// checksumming every read response only costs processor time.
-async fn make_s3_client() -> aws_sdk_s3::Client {
-   let config = aws_config::load_defaults(aws_config::BehaviorVersion::latest()).await;
-   let s3_config =
-      aws_sdk_s3::config::Builder::from(&config).response_checksum_validation(ResponseChecksumValidation::WhenRequired).build();
-
-   aws_sdk_s3::Client::from_conf(s3_config)
 }
 
 async fn open_remote(durable_bucket: &str, serving_bucket: Option<&str>, max_sockets: usize, is_read_only: bool) -> Tiers {
@@ -210,7 +188,7 @@ async fn open_remote(durable_bucket: &str, serving_bucket: Option<&str>, max_soc
    // serves as well.
    let _ = rustls::crypto::ring::default_provider().install_default();
 
-   let client = make_s3_client().await;
+   let client = make_s3_client(None).await;
    let region = client.config().region().map(|region| region.to_string()).unwrap_or_else(|| "us-east-1".to_string());
    let durable: Arc<dyn BlobStore> = Arc::new(S3BlobStore::new(client.clone(), durable_bucket.to_string()));
    let serving: Arc<dyn BlobStore> = match serving_bucket {
@@ -218,7 +196,7 @@ async fn open_remote(durable_bucket: &str, serving_bucket: Option<&str>, max_soc
       None => durable.clone(),
    };
 
-   Tiers { durable, serving, local_roots: Vec::new(), mode: "remote" }
+   Tiers { durable, serving, has_one_tier: serving_bucket.is_none(), local_roots: Vec::new(), mode: "remote" }
 }
 
 async fn open_tiers(options: &Options) -> Result<Tiers, Failure> {
@@ -242,11 +220,7 @@ fn with_disk_cache(serving: Arc<dyn BlobStore>, options: &Options) -> Result<Arc
    match (&options.disk_cache_directory, options.disk_cache_mb) {
       (None, None) => Ok(serving),
       (Some(directory), Some(mb)) => {
-         let cache_options = DiskCacheOptions {
-            directory: directory.clone(),
-            max_bytes: mb.saturating_mul(MIB),
-            max_object_bytes: DEFAULT_MAX_OBJECT_BYTES,
-         };
+         let cache_options = DiskCacheOptions::new(directory.clone(), mb.saturating_mul(MIB));
 
          Ok(Arc::new(DiskCache::new(serving, cache_options)?))
       }
@@ -266,13 +240,10 @@ fn make_replica(
       (None, None) => Ok(None),
       (Some(directory), Some(mb)) => {
          let replica_options = ReplicaOptions {
-            directory: directory.clone(),
-            max_bytes: mb.saturating_mul(MIB),
-            chunk_bytes: REPLICA_CHUNK_BYTES,
-            streams: options.replica_streams.unwrap_or(DEFAULT_REPLICA_STREAMS).max(1),
-            suffixes: list_replica_suffixes(),
+            streams: options.replica_streams.unwrap_or(DEFAULT_STREAMS).max(1),
             heat,
-            min_queries: options.replica_min_queries.unwrap_or(DEFAULT_REPLICA_MIN_QUERIES),
+            min_queries: options.replica_min_queries.unwrap_or(DEFAULT_MIN_QUERIES),
+            ..ReplicaOptions::new(directory.clone(), mb.saturating_mul(MIB))
          };
 
          let replica = Arc::new(ReplicaStore::new(serving, replica_options)?);
@@ -294,6 +265,7 @@ pub async fn open(options: Options) -> Result<Opened, Failure> {
    let engine = Engine::new(EngineOptions {
       cache_bytes: options.cache_mb.map(|mb| mb.saturating_mul(MIB)),
       index_heat: heat,
+      has_one_tier: tiers.has_one_tier,
       ..EngineOptions::new(tiers.durable, serving)
    });
 

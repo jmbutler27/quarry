@@ -509,6 +509,7 @@ pub(crate) mod one_pass {
    use crate::build::builder::BaseContent;
    use crate::build::corpus_counter::CorpusCounter;
    use crate::build::delta::store_segment_files;
+   use crate::build::document_memory::get_document_bytes;
    use crate::build::segment_writer::{write_segment, PairWords, SegmentWriteOptions};
    use crate::manifest::segment_entry::SegmentKind;
 
@@ -519,6 +520,7 @@ pub(crate) mod one_pass {
       salt: u32,
       slice: Vec<SegmentDocument>,
       units: usize,
+      bytes: usize,
       ord_base: u32,
       content: DeltaContent,
    }
@@ -526,9 +528,10 @@ pub(crate) mod one_pass {
    impl SliceWriter<'_> {
       async fn push(&mut self, document: SegmentDocument) -> Result<()> {
          self.units += 1 + document.children.len();
+         self.bytes += get_document_bytes(&document);
          self.slice.push(document);
 
-         if self.units >= self.ctx.max_segment_units {
+         if self.units >= self.ctx.max_segment_units || self.bytes >= self.ctx.max_segment_bytes {
             self.flush().await?;
          }
 
@@ -551,11 +554,12 @@ pub(crate) mod one_pass {
          };
          let result = write_segment(&self.slice, &options).await?;
 
-         store_segment_files(self.ctx.durable.as_ref(), self.ctx.serving.as_ref(), self.ctx.index_id, &result).await?;
+         store_segment_files(self.ctx.durable.as_ref(), self.ctx.copy_tier, self.ctx.index_id, &result).await?;
          self.content.add_stored_segment(result.entry, result.source, result.term_key_collisions);
          self.ord_base += self.slice.len() as u32;
          self.slice.clear();
          self.units = 0;
+         self.bytes = 0;
          Ok(())
       }
    }
@@ -587,6 +591,7 @@ pub(crate) mod one_pass {
          salt: parent.manifest.term_key_salt,
          slice: Vec::new(),
          units: 0,
+         bytes: 0,
          ord_base: 0,
          content: DeltaContent::default(),
       };

@@ -1,6 +1,7 @@
 # Built by scripts/build.mjs
 *.node
 /lambda/
+/server/
 /LICENSE
 
 node_modules/

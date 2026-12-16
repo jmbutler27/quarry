@@ -7,6 +7,7 @@ const path = require('path');
 const BINARIES = {
    'darwin-arm64': 'quarry-node.darwin-arm64.node',
    'linux-x64': 'quarry-node.linux-x64-gnu.node',
+   'linux-arm64': 'quarry-node.linux-arm64-gnu.node',
 };
 
 const binary = BINARIES[`${process.platform}-${process.arch}`];
@@ -136,6 +137,26 @@ class Quarry {
 
    async status(indexId, commitId) {
       return settle(this.#native.status(indexId, commitId));
+   }
+
+   async indexStatus(indexId, options) {
+      return settle(this.#native.indexStatus(indexId, toOptionalJson(options, 'options')));
+   }
+
+   async deleteIndex(indexId) {
+      return settle(this.#native.deleteIndex(indexId));
+   }
+
+   async putWarmList(list, indexes) {
+      return settle(this.#native.putWarmList(list, toJson(indexes, 'indexes')));
+   }
+
+   async getWarmList(list) {
+      return settle(this.#native.getWarmList(list));
+   }
+
+   async listServers(list) {
+      return settle(this.#native.listServers(list));
    }
 
    async setSettings(indexId, settings) {

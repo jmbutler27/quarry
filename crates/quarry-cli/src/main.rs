@@ -3,6 +3,7 @@
 //! list, development S3 buckets.
 
 mod load;
+mod mirror;
 mod stores;
 mod watch;
 mod workers;
@@ -48,6 +49,10 @@ struct StorageArgs {
    #[arg(long, global = true, env = "QUARRY_SERVING_BUCKET")]
    serving_bucket: Option<String>,
 
+   /// Use the durable bucket as the serving tier too, so builds copy no objects
+   #[arg(long, global = true, env = "QUARRY_ONE_BUCKET")]
+   one_bucket: bool,
+
    /// A development bucket the command may use; every bucket must be listed
    #[arg(long = "allow-bucket", global = true, env = "QUARRY_ALLOWED_BUCKETS", value_delimiter = ',')]
    allowed_buckets: Vec<String>,
@@ -66,6 +71,10 @@ struct BuildArgs {
    /// Units (documents plus children) per base segment
    #[arg(long, global = true)]
    max_segment_units: Option<u64>,
+
+   /// MiB that the documents of one segment can take in memory while it is written
+   #[arg(long, global = true, value_parser = clap::value_parser!(u64).range(1..))]
+   max_segment_mb: Option<u64>,
 
    /// With --rebuild-mode parallel, run stored rebuild tasks in this many child processes
    #[arg(long, global = true)]
@@ -122,6 +131,9 @@ enum Command {
 
    /// Collect one index's garbage, sweeping the serving tier too
    Gc { index: String },
+
+   /// Copy the newest epoch of an index to another bucket, such as one in another region
+   Mirror(mirror::MirrorArgs),
 
    /// Restore an epoch in the retention set as the next epoch
    Rollback { index: String, epoch: u64 },
@@ -205,17 +217,25 @@ fn make_engine(stores: &Stores, args: &BuildArgs, host: Option<Arc<dyn BuilderHo
    Engine::new(EngineOptions {
       host,
       max_segment_units: args.max_segment_units,
+      max_segment_bytes: args.max_segment_mb.map(|mb| mb * 1024 * 1024),
       rebuild_mode: Some(to_rebuild_mode(args.rebuild_mode)),
       rebuild_budget_millis: Some(args.rebuild_budget_seconds * 1000),
+      has_one_tier: stores.has_one_tier,
       ..EngineOptions::new(stores.durable.clone(), stores.serving.clone())
    })
 }
 
 async fn run(cli: Cli) -> Result<(), String> {
+   // A mirror has two stores of its own, so it opens neither tier.
+   if let Command::Mirror(args) = cli.command {
+      return mirror::mirror(args, &cli.storage.allowed_buckets, print_json).await;
+   }
+
    let config = StoreConfig {
       data: cli.storage.data.clone(),
       durable_bucket: cli.storage.durable_bucket.clone(),
       serving_bucket: cli.storage.serving_bucket.clone(),
+      has_one_bucket: cli.storage.one_bucket,
       allowed_buckets: cli.storage.allowed_buckets.clone(),
    };
    let stores = open_stores(&config).await?;
@@ -269,6 +289,7 @@ async fn run(cli: Cli) -> Result<(), String> {
          print_json(&engine.gc_with(&index, options).await.map_err(|err| err.to_string())?);
          Ok(())
       }
+      Command::Mirror(_) => Err("a mirror opens its own stores".to_string()),
       Command::Rollback { index, epoch } => {
          print_json(&engine.rollback(&index, epoch).await.map_err(|err| err.to_string())?);
          Ok(())

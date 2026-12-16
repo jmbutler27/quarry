@@ -35,7 +35,7 @@ jobs:
 
          - name: Install the Linux cross-build tools
            run: |
-             rustup target add x86_64-unknown-linux-gnu
+             rustup target add x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu
              brew install zig
              cargo install --locked cargo-zigbuild
 
@@ -50,10 +50,10 @@ jobs:
            working-directory: crates/quarry-node
            run: npm test
 
-         # An artifact does not keep the executable bit of lambda/bootstrap, but a tar file does.
+         # An artifact does not keep the executable bits, but a tar file does.
          - name: Pack the binaries
            working-directory: crates/quarry-node
-           run: tar -czf "$RUNNER_TEMP/binaries.tgz" *.node lambda/bootstrap LICENSE
+           run: tar -czf "$RUNNER_TEMP/binaries.tgz" *.node lambda/bootstrap lambda/arm64/bootstrap server/quarry-server LICENSE
 
          - name: Upload the binaries
            uses: actions/upload-artifact@v4
@@ -89,10 +89,10 @@ jobs:
          - name: Check that the binaries need glibc 2.28 or earlier
            working-directory: crates/quarry-node
            run: |
-             for binary in quarry-node.linux-x64-gnu.node lambda/bootstrap; do
-                needed=$(objdump -T "$binary" | grep -o 'GLIBC_[0-9.]*' | sed 's/GLIBC_//' | sort -V | tail -n 1)
+             for binary in quarry-node.linux-*.node lambda/bootstrap lambda/arm64/bootstrap server/quarry-server; do
+                needed=$(readelf --version-info "$binary" | grep -o 'GLIBC_[0-9.]*' | sed 's/GLIBC_//' | sort -V | tail -n 1)
                 echo "$binary needs glibc $needed"
-                if [ "$(printf '%s\n2.28\n' "$needed" | sort -V | tail -n 1)" != "2.28" ]; then
+                if [ -z "$needed" ] || [ "$(printf '%s\n2.28\n' "$needed" | sort -V | tail -n 1)" != "2.28" ]; then
                    exit 1
                 fi
              done
@@ -101,9 +101,39 @@ jobs:
            working-directory: crates/quarry-node
            run: npm test
 
+         - name: Test the binding and the Lambda hosts on Amazon Linux 2023
+           run: crates/quarry-node/scripts/check-lambda.sh x64
+
+   test-linux-arm64:
+      name: Test the Linux arm64 binaries
+      needs: build
+      # They run on Amazon Linux 2023 here, which has glibc 2.34. The other job checks that
+      # they need no more than 2.28.
+      runs-on: ubuntu-24.04-arm
+
+      steps:
+         - name: Checkout repository
+           uses: actions/checkout@v4
+
+         - name: Download the binaries
+           uses: actions/download-artifact@v4
+           with:
+              name: binaries
+              path: ${{ runner.temp }}
+
+         - name: Unpack the binaries
+           working-directory: crates/quarry-node
+           run: tar -xzmf "$RUNNER_TEMP/binaries.tgz"
+
+         - name: Start the server on Amazon Linux 2023
+           run: crates/quarry-server/scripts/check-binary.sh crates/quarry-node/server/quarry-server
+
+         - name: Test the binding and the Lambda hosts on Amazon Linux 2023
+           run: crates/quarry-node/scripts/check-lambda.sh arm64
+
    publish-crate:
       name: Publish to crates.io
-      needs: test-linux
+      needs: [ test-linux, test-linux-arm64 ]
       runs-on: ubuntu-latest
       permissions:
          contents: read
@@ -127,7 +157,7 @@ jobs:
 
    publish-npm:
       name: Publish to npm
-      needs: test-linux
+      needs: [ test-linux, test-linux-arm64 ]
       runs-on: ubuntu-latest
       permissions:
          contents: read

@@ -207,7 +207,8 @@ uses it. A host wraps its serving tier in a `DiskCache` with these options:
 
    * `directory`: a folder, such as the ephemeral storage of the host. The disk cache
      keeps its files in a subfolder of its own, `quarry-disk-cache`.
-   * `max_bytes`: the most bytes that the disk cache keeps.
+   * `max_bytes`: the most disk that the files of the disk cache take. Each file takes a
+     whole number of 4 KiB blocks, and many reads are smaller than one block.
    * `max_object_bytes`: the largest read that the disk cache keeps (4 MiB by default).
 
 The disk cache works as follows:
@@ -249,11 +250,22 @@ cost. A host whose instances have local disk can wrap the serving tier in a loca
      before any rescore matrix, because the probe scan makes most of the requests of a
      vector query.
    * **It copies in the background and leaves the network to the queries.** One task
-     copies the queued objects one at a time. It uses large ranged reads, with only a few
-     in flight. Thus the copy leaves the network to the queries that run at the same time.
+     copies the queued objects, in order. It uses large ranged reads, with only `streams`
+     full of them in flight for all the objects together. Thus the copy leaves the network
+     to the queries that run at the same time. Small objects are copied several at once,
+     because each one is a whole request.
+   * **It flushes each range to the disk.** The range counts against `streams` until then.
+     Thus, on Linux, a copy is whole only when the disk has its data. Otherwise the system
+     writes gigabytes after the copies are done, and the searches that read them wait for
+     the disk.
    * **It answers from a copy only when the copy is whole.** Until then, every read goes
      to the store, so no query reads a partial copy. After that, every ranged read of the
-     object comes from the local file.
+     object comes from the local file. The first such read opens the file, and later reads
+     use it again. The copies that were read most recently stay open, up to a limit, so
+     thousands of copies stay within a host's limit on open files. The limit is an option
+     of the host: 256 by default, and `MAX_OPEN_COPIES` of the [search server](server.md).
+     The replica does not map the files into memory: when memory is short, the page faults
+     of a map read ahead and push out the pages that other reads need.
    * **It stays within a byte limit.** When a new copy does not fit, the replica removes
      copies to make room. It never copies an object that is larger than the limit.
    * **It changes nothing that a query returns.** Objects are immutable, so a copy holds
@@ -264,6 +276,21 @@ Without query counts, the replica copies every chosen object on its first read a
 room by least-recent read. This is a good fit for a worker that serves one index for some
 time. A worker that many indexes share gives the replica their query counts
 ([sharing one worker](#sharing-one-worker-across-many-indexes)).
+
+**Whole indexes.** A host can also choose which indexes to keep whole on local disk, for a
+long-lived process that serves many indexes:
+
+   * `copy_index` queues copies of all the objects that the host names, whatever their
+     suffixes and query counts. The objects of a new epoch of a local index go first, then
+     the indexes that the host chose, then the indexes that their queries chose. The host
+     can pin them.
+   * `has_all` tells whether an epoch is whole on local disk.
+   * `retain_index` removes the copies that a new epoch no longer needs, or every copy of
+     an index.
+   * With the eviction order `LeastRecentlyQueried`, the replica makes room by removing
+     every copy of the index queried longest ago. It does this only for an index queried
+     since then, and never removes a pinned copy. `take_evicted` names the indexes that
+     lost their copies.
 
 The replica stays for the life of the instance. It keeps its copies in a subfolder of its
 own, `quarry-replica`, of the folder that the host gives it. It starts empty: it removes
@@ -311,7 +338,9 @@ deployment can make a worker copy those indexes before their queries arrive.
 
    * **The host names the indexes.** `Engine::list_query_objects` lists the serving-tier
      objects that a query of the newest epoch of an index can read. It gives the size and
-     role of each object (small, dictionary, postings, and so on) from the manifest. The
+     role of each object (small, dictionary, postings, and so on) from the manifest. It
+     leaves out the dictionary of each segment that the epoch's shared dictionary
+     covers, because queries look up those segments' terms in the shared dictionary. The
      host seeds the local replica with these objects (`ReplicaStore::seed`), most wanted
      first. Seeded copies go before any copy that a read queued. They skip the size
      request when the manifest gave the size. They are pinned: no other copy displaces
@@ -415,6 +444,26 @@ For example, an epoch that adds a delta segment still references the existing ba
 the next queries read only the blocks of the new delta and the new tombstone files. A new
 epoch never causes a new download of the base.
 
+### Copy, then switch
+
+A merge can make every object of an index new. On a worker that keeps the index whole on
+local disk, the first searches of that epoch then read everything from storage. Such a
+host can keep searches on the old epoch until the new one is local too:
+
+   * `Engine::set_local_epoch` tells the engine which epoch of an index is whole on local
+     disk.
+   * When the worker finds a newer epoch, searches that name no epoch stay on the local
+     one. The host copies the objects of the new epoch (`Engine::list_epoch_objects`), and
+     then calls `set_local_epoch` again.
+   * The wait has a limit, `max_switch_delay_millis` (300 seconds by default). It starts
+     when the refresh that found the new epoch was due, so a late refresh does not add to
+     it. After the limit, searches read the newest epoch, from storage where they must.
+   * Searches never go back to an epoch older than one that they have read.
+
+A request that names an epoch gets that epoch ([pinned epochs](#pinned-epochs)). The limit
+is less than every grace period of garbage collection, so the objects of the old epoch are
+still there.
+
 ## Reader protocol
 
 ### The idea
@@ -444,6 +493,8 @@ again.
 `settings` of the cached manifest (default 60, allowed 1–900; [Builder](builder.md) lists
 every setting). For each index, a worker caches the newest epoch that it has seen, the
 manifest of that epoch, and the time when it last confirmed that the epoch was the newest.
+A worker keeps at most `manifest_cache_bytes` of manifests (64 MiB by default, by their
+stored size), and reads a manifest again when it needs one that it dropped.
 
    1. **Choose the epoch.** If the worker confirmed the cached epoch less than
       `refreshSeconds` ago, use the cached epoch. If not, list `log/` on the durable tier.
@@ -454,12 +505,12 @@ manifest of that epoch, and the time when it last confirmed that the epoch was t
       cached epoch, the cached epoch is still the newest. In both cases, record the
       confirmation time.
    2. **If the listing fails** (an error or the 4-second timeout), continue to serve the
-      cached epoch and try the listing again on the next query. A worker can do this for
-      at most 15 minutes after the refresh time of the cached epoch, that is, until 15
-      minutes after the moment when the listing first became due. After that, the worker
-      fails the queries of the index. It does not serve an epoch that garbage collection
-      has possibly deleted. A worker with no cached epoch has no epoch to serve, and fails
-      the query.
+      cached epoch, and try the listing again on the first query after 10 seconds. A
+      worker can do this for at most 15 minutes after the refresh time of the cached
+      epoch, that is, until 15 minutes after the moment when the listing first became due.
+      After that, the worker fails the queries of the index. It does not serve an epoch
+      that garbage collection has possibly deleted. A worker with no cached epoch has no
+      epoch to serve, and fails the query.
    3. **Get the manifest.** If the manifest of the chosen epoch is not cached, read
       `log/{epoch}.json` from the durable tier. Manifests never change, so a cached
       manifest is valid while its log entry exists.
@@ -473,7 +524,8 @@ manifest of that epoch, and the time when it last confirmed that the epoch was t
       refresh interval) and retries the whole query once on the newest epoch. If the retry
       also fails, the query fails.
 
-An empty log means that the index does not exist. The query fails with an index-not-found
+An empty log means that the index does not exist, as does a newest epoch that
+[deletes it](producers.md#deleting-an-index). The query fails with an index-not-found
 error.
 
 Listings stay short because garbage collection keeps the log short. The retention set is
@@ -511,11 +563,11 @@ with NotFound.
 
 **A pin has an age limit.** A worker honors a pin only while the epoch is the newest that
 the worker knows, or was replaced no more than `rollbackSeconds` ago. The worker reads the
-time of the replacement from the manifest of the next epoch. An older pin fails with
-NotFound, also when the worker still has the old manifest and its objects in a cache. This
-limits how long a caller can read a deleted document, or a document with its old
-audiences, through a pin. A host that needs a shorter limit must not pass `epoch` from its
-callers.
+time of the replacement from the manifest of the next epoch that the log has, because a
+log can skip epoch numbers. An older pin fails with NotFound, also when the worker still
+has the old manifest and its objects in a cache. This limits how long a caller can read a
+deleted document, or a document with its old audiences, through a pin. A host that needs a
+shorter limit must not pass `epoch` from its callers.
 
 **Planned, not built:** the `head` check and HTTP 410 below. The engine makes no `head`
 request for a pinned epoch and has no distinct error for a pinned epoch that is gone. As
@@ -542,10 +594,11 @@ as `QuarryError` values:
    * `NotFound` for a missing index, entry, or block; and
    * `Other` for a failed listing.
 
-The HTTP status is the mapping for an HTTP host to use. **Planned, not built:** an HTTP
-host. The [Lambda query host](run-modes.md#the-query-host) reports each of these failures
-as a function failure with the error type `QuarryError`. For an `Other` error, the host
-writes the cause to its log and returns a fixed message, because a storage error can name
+The HTTP status is the mapping for an HTTP host to use. The
+[search server](server.md#errors) is one, and it answers 404 where the table says 410. The
+[Lambda query host](run-modes.md#the-query-host) reports each of these failures as a
+function failure with the error type `QuarryError`. For an `Other` error, the host writes
+the cause to its log and returns a fixed message, because a storage error can name
 buckets, keys, and request IDs. A host of your own must do the same before it sends an
 error to an end user.
 

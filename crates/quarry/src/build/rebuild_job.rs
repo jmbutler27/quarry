@@ -7,11 +7,12 @@
 //! cuts segments wherever the running unit count reaches `maxSegmentUnits`, and counts sum
 //! the same way, so the single, serial, and parallel modes build the same index.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
 use bytes::Bytes;
+use futures::stream::FuturesUnordered;
 use futures::{StreamExt, TryStreamExt};
 use indexmap::IndexMap;
 use serde::de::DeserializeOwned;
@@ -19,8 +20,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::sync::OnceCell;
 
-use crate::build::builder::{BaseContent, EpochSnapshot, JobContext, JobResult};
-use crate::build::claims::{generate_nonce, LEASE_MARGIN_SECONDS};
+use crate::build::builder::{BaseContent, EpochSnapshot, JobContext, JobResult, TaskRun};
+use crate::build::claims::generate_nonce;
 use crate::build::corpus_counter::{CorpusCounter, CounterState};
 use crate::build::delete_versions::{DeleteVersions, FilterDelete, IdDelete};
 use crate::build::delta::{
@@ -28,18 +29,20 @@ use crate::build::delta::{
    parse_fetched_part, reject_record, store_segment_files, to_filter_delete, write_delete_versions, write_delta_segment, write_tombstones,
    DeltaContent, DeltaCounts, ParentEpoch, PendingTransaction, Rejection, LOOKUP_BATCH,
 };
+use crate::build::document_memory::get_document_bytes;
 use crate::build::log::{get_index_prefix, list_all};
 use crate::build::merge::{add_shared_dictionary, for_each_live_document};
 use crate::build::quarantine::{REASON_BUILD_FAILURE, REASON_EMPTYING_REPLACE};
 use crate::build::segment_writer::{is_term_key_collision, write_segment, PairWords, SegmentDocument, SegmentWriteOptions, SourceRef};
 use crate::build::settings::IndexSettings;
+use crate::build::task_attempts::{create_marker, get_attempt_lease_millis, list_attempts, read_attempts, record_failure, TaskAttempts};
 use crate::errors::{QuarryError, Result};
 use crate::ids::ksuid::{generate_ksuid, SystemRandom};
 use crate::manifest::manifest::get_log_key;
 use crate::manifest::segment_entry::{get_segment_entry_json, SegmentEntry, SegmentKind};
 use crate::producer::format::{CommitKind, ParsedOperation};
 use crate::schema::index_schema::{get_schema_hash, list_pair_variants, FieldDefinition, IndexSchema, Unit};
-use crate::storage::blob_store::{BlobStore, ListEntry, PutResult};
+use crate::storage::blob_store::{BlobStore, PutResult};
 use crate::storage::create_with_confirmation::create_with_confirmation;
 
 /// About how many bytes of parts one scan, statistics, or pairs task reads. Tasks are cut
@@ -130,6 +133,11 @@ pub struct RebuildTask {
    pub index: usize,
    #[serde(default, skip_serializing_if = "Option::is_none")]
    pub salt: Option<u32>,
+
+   /// A name of this run of the task, which its attempt marker records, so that the
+   /// coordinator can tell which attempt failed.
+   #[serde(default, skip_serializing_if = "Option::is_none")]
+   pub runner: Option<String>,
 }
 
 impl RebuildTask {
@@ -170,13 +178,6 @@ pub enum MergeJobStatus {
    Rejected,
 }
 
-/// Get the lease of a task attempt (docs/builder.md#attempts-and-rejection). A marker does
-/// not record its runner's `limitSeconds`, so the lease takes their bound,
-/// `maxMergeSeconds`: an attempt that can still be running never counts as failed.
-fn get_attempt_lease_millis(settings: &IndexSettings) -> i64 {
-   ((settings.max_merge_seconds + LEASE_MARGIN_SECONDS) * 1000.0) as i64
-}
-
 /// Find where the merge job on an epoch stands. A rejected merge has no transaction to
 /// quarantine, so this answers the builder's choice of work before it opens the job.
 pub async fn get_merge_job_status(
@@ -195,39 +196,10 @@ pub async fn get_merge_job_status(
       return Ok(MergeJobStatus::NotStarted);
    }
 
-   let attempts = count_failed_attempts_in(&folder, &entries, now, get_attempt_lease_millis(settings));
-   let is_rejected = attempts.iter().any(|(name, &count)| count >= limit && !keys.contains(&get_output_key_of(&folder, name)));
+   let attempts = read_attempts(&folder, &entries, now, get_attempt_lease_millis(settings));
+   let is_rejected = attempts.iter().any(|(name, attempts)| attempts.failed >= limit && !keys.contains(&get_output_key_of(&folder, name)));
 
    Ok(if is_rejected { MergeJobStatus::Rejected } else { MergeJobStatus::InProgress })
-}
-
-/// Count each task's attempt markers whose lease has passed among a job folder's objects,
-/// by task name. As for a claim, the age is the builder's clock minus the marker's storage
-/// time, so no builder compares its clock with another's. A marker inside its lease can
-/// belong to a runner that is still at work, so it is no sign of a failure.
-fn count_failed_attempts_in(folder: &str, entries: &[ListEntry], now: i64, lease_millis: i64) -> HashMap<String, u32> {
-   let prefix = format!("{folder}attempts/");
-   let mut counts = HashMap::new();
-   let expired = entries.iter().filter(|entry| now - entry.last_modified >= lease_millis);
-
-   for key in expired.filter_map(|entry| entry.key.strip_prefix(&prefix)) {
-      *counts.entry(get_attempt_task_name(key).to_string()).or_insert(0) += 1;
-   }
-
-   counts
-}
-
-/// List the tasks that a runner holds: those with an attempt marker inside its lease.
-fn list_held_tasks_in(folder: &str, entries: &[ListEntry], now: i64, lease_millis: i64) -> HashSet<String> {
-   let prefix = format!("{folder}attempts/");
-   let live = entries.iter().filter(|entry| now - entry.last_modified < lease_millis);
-
-   live.filter_map(|entry| entry.key.strip_prefix(&prefix)).map(|key| get_attempt_task_name(key).to_string()).collect()
-}
-
-/// The task name of an attempt marker's key after `attempts/`: `{task}-{nnn}.json`.
-fn get_attempt_task_name(key: &str) -> &str {
-   key.rsplit_once('-').map_or("", |(name, _)| name)
 }
 
 /// The output key of the task a name (`{stage}-{salt}-{index}`) identifies.
@@ -278,6 +250,11 @@ struct ScanOutput {
    attempt: u32,
    operations: Vec<ScannedOperation>,
 
+   /// The estimated memory of each operation's document, in the order of `operations`. Empty
+   /// in the output of a version that did not know it.
+   #[serde(default, skip_serializing_if = "Vec::is_empty")]
+   bytes: Vec<usize>,
+
    /// Upserts the remembered filter deletes make stale.
    filtered: u64,
 
@@ -296,6 +273,30 @@ struct CountOutput {
    /// input, since a merge has no scan.
    #[serde(default, skip_serializing_if = "Vec::is_empty")]
    live: Vec<(u32, u32)>,
+
+   /// The estimated memory of each of those documents, as in a scan's output.
+   #[serde(default, skip_serializing_if = "Vec::is_empty")]
+   live_bytes: Vec<usize>,
+}
+
+/// A document that a write task will hold: its part, its index there, and its size.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct Kept {
+   part: usize,
+   index: usize,
+   units: usize,
+   bytes: usize,
+}
+
+impl ScanOutput {
+   fn add(&mut self, operation: ScannedOperation, bytes: usize) {
+      self.operations.push(operation);
+      self.bytes.push(bytes);
+   }
+
+   fn into_sized(self) -> impl Iterator<Item = (ScannedOperation, usize)> {
+      self.operations.into_iter().zip(self.bytes.into_iter().chain(std::iter::repeat(0)))
+   }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -649,6 +650,7 @@ impl<'a> RebuildJob<'a> {
          stage,
          index,
          salt,
+         runner: None,
       }
    }
 
@@ -678,17 +680,16 @@ impl<'a> RebuildJob<'a> {
          return Ok(Progress::Tasks(tasks));
       };
 
-      let entries = list_all(store.as_ref(), &format!("{}attempts/", self.folder), None, None).await?.entries;
-      let (now, lease_millis) = (self.ctx.clock.now(), get_attempt_lease_millis(self.ctx.settings));
-      let attempts = count_failed_attempts_in(&self.folder, &entries, now, lease_millis);
-      let held = list_held_tasks_in(&self.folder, &entries, now, lease_millis);
+      let entries = list_attempts(store.as_ref(), &self.folder, None).await?;
+      let attempts = read_attempts(&self.folder, &entries, self.ctx.clock.now(), get_attempt_lease_millis(self.ctx.settings));
+      let find = |task: &RebuildTask| attempts.get(&task.get_name()).copied().unwrap_or_default();
       let limit = self.get_failure_limit();
 
-      if tasks.iter().any(|task| attempts.get(&task.get_name()).is_some_and(|&count| count >= limit)) {
+      if tasks.iter().any(|task| find(task).failed >= limit) {
          return Ok(Progress::Rejected(self.reject(REASON_BUILD_FAILURE)));
       }
 
-      let free: Vec<RebuildTask> = tasks.into_iter().filter(|task| !held.contains(&task.get_name())).collect();
+      let free: Vec<RebuildTask> = tasks.into_iter().filter(|task| !find(task).is_held).collect();
 
       Ok(if free.is_empty() { Progress::Held } else { Progress::Tasks(free) })
    }
@@ -776,26 +777,19 @@ impl<'a> RebuildJob<'a> {
          return Ok(Some(0));
       };
 
-      let prefix = format!("{}attempts/{}-", self.folder, task.get_name());
-      let entries = list_all(store.as_ref(), &prefix, None, None).await?.entries;
-      let lease_millis = get_attempt_lease_millis(self.ctx.settings);
+      let name = task.get_name();
+      let entries = list_attempts(store.as_ref(), &self.folder, Some(&name)).await?;
       let now = self.ctx.clock.now();
+      let attempts: TaskAttempts =
+         read_attempts(&self.folder, &entries, now, get_attempt_lease_millis(self.ctx.settings)).remove(&name).unwrap_or_default();
 
-      if entries.iter().any(|entry| now - entry.last_modified < lease_millis) {
+      if attempts.is_held {
          return Ok(None);
       }
 
-      let attempt = entries.len() as u32;
-      let key = format!("{prefix}{attempt:03}.json");
+      let is_created = create_marker(store.as_ref(), &self.folder, &name, attempts.markers, now, task.runner.as_deref()).await?;
 
-      // The nonce keeps two runners' markers from sharing their bytes, so that create
-      // with confirmation never takes another runner's marker as its own. It comes from
-      // the system, not the job's source, so the outputs do not depend on the attempts.
-      let marker = serde_json::json!({ "attempt": attempt, "nonce": generate_nonce(&SystemRandom), "startedAt": now });
-      let body = Bytes::from(serde_json::to_vec(&marker).map_err(QuarryError::other)?);
-      let is_created = create_with_confirmation(store.as_ref(), &key, body).await? == PutResult::Created;
-
-      Ok(is_created.then_some(attempt))
+      Ok(is_created.then_some(attempts.markers))
    }
 
    /// Run one task and store its output.
@@ -874,10 +868,10 @@ impl<'a> RebuildJob<'a> {
                         if is_removed_by_remembered_filter(deletes, &document, version) {
                            output.filtered += 1;
                         } else {
-                           output.operations.push((id, version, true, part, position, get_units(&document)));
+                           output.add((id, version, true, part, position, get_units(&document)), get_document_bytes(&document));
                         }
                      }
-                     ParsedOperation::Delete { id, version, .. } => output.operations.push((id, version, false, part, position, 0)),
+                     ParsedOperation::Delete { id, version, .. } => output.add((id, version, false, part, position, 0), 0),
                   }
                }
 
@@ -910,7 +904,10 @@ impl<'a> RebuildJob<'a> {
             return Ok(());
          }
 
-         output.operations.push((document.id.clone(), document.version, true, part, ordinal as usize, get_units(&document)));
+         output.add(
+            (document.id.clone(), document.version, true, part, ordinal as usize, get_units(&document)),
+            get_document_bytes(&document),
+         );
          Ok(())
       };
 
@@ -966,7 +963,7 @@ impl<'a> RebuildJob<'a> {
    /// replace's ID deletes removes it (a survivor wins a tie, since an upsert applies
    /// only above the stored version), then the remembered ID deletes.
    fn plan_replace(&self, scans: Vec<ScanOutput>) -> RebuildPlan {
-      let mut best: HashMap<String, (u64, usize, usize, usize)> = HashMap::new();
+      let mut best: HashMap<String, (u64, Kept)> = HashMap::new();
       let mut deletes: IndexMap<String, u64> = IndexMap::new();
       let mut plan = RebuildPlan { deleted_at: self.ctx.clock.now(), ..RebuildPlan::default() };
       let mut part_upserts = 0u64;
@@ -977,13 +974,13 @@ impl<'a> RebuildJob<'a> {
 
          plan.stale += scan.filtered;
          plan.operations += scan.filtered;
-         plan.dropped.extend(scan.dropped);
+         plan.dropped.extend(scan.dropped.iter().cloned());
 
          if !is_survivor_scan {
             part_filtered += scan.filtered;
          }
 
-         for (id, version, is_upsert, part, index, units) in scan.operations {
+         for ((id, version, is_upsert, part, index, units), bytes) in scan.into_sized() {
             if !is_survivor_scan {
                plan.operations += 1;
             }
@@ -1006,16 +1003,16 @@ impl<'a> RebuildJob<'a> {
             }
 
             if best.get(&id).is_none_or(|winner| version >= winner.0) {
-               best.insert(id, (version, part, index, units));
+               best.insert(id, (version, Kept { part, index, units, bytes }));
             }
          }
       }
 
       let remembered = self.get_delete_versions();
-      let mut kept: Vec<(usize, usize, usize)> = best
+      let mut kept: Vec<Kept> = best
          .into_iter()
          .filter(|(id, winner)| remembered.find(id).is_none_or(|deleted| winner.0 > deleted.version))
-         .map(|(_, (_, part, index, units))| (part, index, units))
+         .map(|(_, (_, kept))| kept)
          .collect();
 
       // Versions on the wrong scale, such as source versions below a remembered replace
@@ -1026,7 +1023,7 @@ impl<'a> RebuildJob<'a> {
 
       kept.sort_unstable();
 
-      let kept_parts = kept.iter().filter(|(part, _, _)| *part <= self.parts).count() as u64;
+      let kept_parts = kept.iter().filter(|kept| kept.part <= self.parts).count() as u64;
 
       plan.stale += part_upserts - kept_parts;
       plan.deletes = deletes.into_iter().collect();
@@ -1039,7 +1036,7 @@ impl<'a> RebuildJob<'a> {
    /// copies and of the transaction's filter deletes, and the recorded deletes.
    async fn plan_changes(&self, scans: Vec<ScanOutput>) -> Result<RebuildPlan> {
       let parent = self.get_parent()?;
-      let mut winners: IndexMap<String, ScannedOperation> = IndexMap::new();
+      let mut winners: IndexMap<String, (ScannedOperation, usize)> = IndexMap::new();
       let mut plan = RebuildPlan { deleted_at: self.ctx.clock.now(), ..RebuildPlan::default() };
       let mut tombstones: BTreeMap<usize, BTreeSet<u32>> = BTreeMap::new();
       let mut kept = Vec::new();
@@ -1048,30 +1045,30 @@ impl<'a> RebuildJob<'a> {
          plan.stale += scan.filtered;
          plan.operations += scan.filtered;
 
-         for operation in scan.operations {
+         for (operation, bytes) in scan.into_sized() {
             plan.operations += 1;
             plan.delete_operations += u64::from(!operation.2);
 
             let is_better =
-               winners.get(&operation.0).is_none_or(|current| is_better_operation(operation.1, !operation.2, current.1, !current.2));
+               winners.get(&operation.0).is_none_or(|(current, _)| is_better_operation(operation.1, !operation.2, current.1, !current.2));
 
             if is_better {
-               winners.insert(operation.0.clone(), operation);
+               winners.insert(operation.0.clone(), (operation, bytes));
             }
          }
       }
 
       plan.stale += (plan.operations - plan.stale) - winners.len() as u64;
 
-      let mut ordered: Vec<ScannedOperation> = winners.into_values().collect();
+      let mut ordered: Vec<(ScannedOperation, usize)> = winners.into_values().collect();
 
-      ordered.sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
+      ordered.sort_by(|(a, _), (b, _)| a.0.as_bytes().cmp(b.0.as_bytes()));
 
       for batch in ordered.chunks(LOOKUP_BATCH) {
-         let ids: Vec<&str> = batch.iter().map(|operation| operation.0.as_str()).collect();
+         let ids: Vec<&str> = batch.iter().map(|(operation, _)| operation.0.as_str()).collect();
          let found = parent.get_stored_many(&ids).await?;
 
-         for ((id, version, is_upsert, part, index, units), (live, stored)) in batch.iter().cloned().zip(found) {
+         for (((id, version, is_upsert, part, index, units), bytes), (live, stored)) in batch.iter().cloned().zip(found) {
             if stored.is_some_and(|stored| version <= stored) {
                plan.stale += 1;
                continue;
@@ -1082,7 +1079,7 @@ impl<'a> RebuildJob<'a> {
             }
 
             if is_upsert {
-               kept.push((part, index, units));
+               kept.push(Kept { part, index, units, bytes });
             } else {
                plan.deletes.push((id, version));
             }
@@ -1108,7 +1105,9 @@ impl<'a> RebuildJob<'a> {
             self.outputs.read::<CountOutput>(&key).await?.ok_or_else(|| QuarryError::Other(format!("the merge has no output {key}")))?;
          let (part, _) = self.get_unit_parts(index);
 
-         kept.extend(output.live.into_iter().map(|(ordinal, units)| (part, ordinal as usize, units as usize)));
+         let sized = output.live.into_iter().zip(output.live_bytes.into_iter().chain(std::iter::repeat(0)));
+
+         kept.extend(sized.map(|((ordinal, units), bytes)| Kept { part, index: ordinal as usize, units: units as usize, bytes }));
       }
 
       self.plan_slices(&mut plan, &kept);
@@ -1119,26 +1118,30 @@ impl<'a> RebuildJob<'a> {
    }
 
    /// Cut the kept upserts, in part and operation order, into slices wherever the
-   /// running unit count reaches `maxSegmentUnits`. A replace or a merge always writes at
+   /// running unit count reaches `maxSegmentUnits`, or the running memory of the documents
+   /// reaches `maxSegmentBytes`. A replace or a merge always writes at
    /// least one base segment; a transaction over the caps writes none when it upserts
    /// nothing.
-   fn plan_slices(&self, plan: &mut RebuildPlan, kept: &[(usize, usize, usize)]) {
+   fn plan_slices(&self, plan: &mut RebuildPlan, kept: &[Kept]) {
       let last = self.get_last_position();
-      let mut units = 0;
+      let (mut units, mut bytes) = (0, 0);
       let mut ord_base = 0u32;
       let mut start: Option<(usize, usize)> = None;
 
-      for (position, &(part, index, winner_units)) in kept.iter().enumerate() {
+      for (position, document) in kept.iter().enumerate() {
+         let (part, index) = (document.part, document.index);
+
          plan.winners.entry(part).or_default().push(index);
          start = start.or(Some((part, index)));
-         units += winner_units;
+         units += document.units;
+         bytes += document.bytes;
 
-         if units >= self.ctx.max_segment_units {
-            let end = kept.get(position + 1).map_or(last, |next| (next.0, next.1));
+         if units >= self.ctx.max_segment_units || bytes >= self.ctx.max_segment_bytes {
+            let end = kept.get(position + 1).map_or(last, |next| (next.part, next.index));
 
             plan.slices.push(SlicePlan { ord_base, start: start.take().unwrap(), end });
             ord_base = (position + 1) as u32;
-            units = 0;
+            (units, bytes) = (0, 0);
          }
       }
 
@@ -1253,11 +1256,13 @@ impl<'a> RebuildJob<'a> {
       let schema = self.schema;
       let mut counter = CorpusCounter::new(schema);
       let mut live = Vec::new();
+      let mut live_bytes = Vec::new();
       let is_listing_live = self.kind == JobKind::Merge && stage == RebuildStage::Statistics;
       let pair_words = if stage == RebuildStage::Pairs { Some(self.get_pair_words().await?) } else { None };
       let mut visit = |document: SegmentDocument, (_, ordinal): (usize, usize)| {
          if is_listing_live {
             live.push((ordinal as u32, get_units(&document) as u32));
+            live_bytes.push(get_document_bytes(&document));
          }
 
          match pair_words {
@@ -1274,7 +1279,7 @@ impl<'a> RebuildJob<'a> {
          _ => self.for_each_winner(first, last, |_| true, &mut visit).await?,
       }
 
-      let output = CountOutput { attempt, counts: counter.to_state(), live };
+      let output = CountOutput { attempt, counts: counter.to_state(), live, live_bytes };
 
       self.outputs.store(&self.get_key(stage, index, None), &output).await
    }
@@ -1419,7 +1424,7 @@ impl<'a> RebuildJob<'a> {
          Ok(result) => {
             // A task copies its own segment to the serving tier, so the commit that
             // adopts every slice copies nothing, however large the index.
-            store_segment_files(self.ctx.durable.as_ref(), self.ctx.serving.as_ref(), self.ctx.index_id, &result).await?;
+            store_segment_files(self.ctx.durable.as_ref(), self.ctx.copy_tier, self.ctx.index_id, &result).await?;
 
             WriteOutput {
                attempt,
@@ -1518,6 +1523,7 @@ impl<'a> RebuildJob<'a> {
    async fn advance(&self, mode: RebuildMode, phases: &mut IndexMap<String, f64>) -> Result<Option<Progress>> {
       let started = self.ctx.clock.now();
       let mut ran = 0usize;
+      let mut idle: Option<Vec<String>> = None;
 
       loop {
          // Without this check, the runners of a stale job's tasks do nothing, and the
@@ -1534,7 +1540,17 @@ impl<'a> RebuildJob<'a> {
          let stage_started = self.ctx.clock.now();
 
          match mode {
-            RebuildMode::Parallel => self.run_parallel(&tasks).await?,
+            RebuildMode::Parallel => {
+               let names: Vec<String> = tasks.iter().map(RebuildTask::get_name).collect();
+
+               // Workers took the same tasks before, and left no output and no failure. One of
+               // an earlier version does that for a task that it takes for held by another.
+               if idle.as_ref() == Some(&names) {
+                  return Ok(None);
+               }
+
+               idle = (!self.run_parallel(tasks).await?).then_some(names);
+            }
             RebuildMode::Serial => {
                for task in &tasks {
                   if ran > 0 && self.ctx.clock.now() - started >= self.ctx.rebuild_budget_millis {
@@ -1575,15 +1591,81 @@ impl<'a> RebuildJob<'a> {
       Ok(output.is_some_and(|output| output.collision))
    }
 
-   async fn run_parallel(&self, tasks: &[RebuildTask]) -> Result<()> {
-      if let Some(result) = self.ctx.host.run_rebuild_tasks(tasks).await {
-         return result;
+   /// Returns whether a task failed, and can be tried again.
+   async fn run_parallel(&self, tasks: Vec<RebuildTask>) -> Result<bool> {
+      let workers = self.ctx.host.count_task_workers();
+
+      if workers > 0 {
+         return self.run_on_workers(tasks, workers).await;
       }
 
       let concurrency = if tasks[0].stage == RebuildStage::Write { 1 } else { LOCAL_REBUILD_CONCURRENCY };
 
       futures::stream::iter(tasks.iter()).map(|task| self.run_task(task)).buffer_unordered(concurrency).try_collect::<Vec<()>>().await?;
-      Ok(())
+      Ok(false)
+   }
+
+   /// Run the tasks of a stage on the host's workers, `workers` at once. A task that fails
+   /// stops no other, and is tried again at once when its attempts allow it. When the host
+   /// must stop, no more tasks start, and the ones that run are waited for. Returns whether a
+   /// task failed.
+   async fn run_on_workers(&self, tasks: Vec<RebuildTask>, workers: usize) -> Result<bool> {
+      let stage = tasks[0].stage;
+      let host = self.ctx.host;
+      let mut waiting: VecDeque<RebuildTask> = tasks.into();
+      let mut running = FuturesUnordered::new();
+      let mut stopped: Option<QuarryError> = None;
+      let mut has_failed = false;
+
+      loop {
+         while stopped.is_none() && running.len() < workers && !waiting.is_empty() {
+            if let Err(err) = host.check_task_time(stage) {
+               stopped = Some(err);
+               break;
+            }
+
+            if let Some(task) = waiting.pop_front() {
+               let task = RebuildTask { runner: Some(generate_nonce(&SystemRandom)), ..task };
+
+               running.push(async move {
+                  let run = host.run_rebuild_task(&task).await;
+
+                  (task, run)
+               });
+            }
+         }
+
+         let Some((task, run)) = running.next().await else {
+            break;
+         };
+
+         has_failed |= matches!(run, TaskRun::Failed);
+
+         match run {
+            TaskRun::Done => {}
+            TaskRun::Unknown(err) => stopped = stopped.or(Some(err)),
+            TaskRun::Failed => match self.record_failure(&task).await {
+               // The job is rejected at the next look, so nothing more of it is worth a worker.
+               Ok(attempts) if attempts.failed >= self.get_failure_limit() => waiting.clear(),
+               Ok(attempts) if !attempts.is_held => waiting.push_front(task),
+               Ok(_) => {}
+               Err(err) => stopped = stopped.or(Some(err)),
+            },
+         }
+      }
+
+      stopped.map_or_else(|| host.finish_stage(stage), Err)?;
+      Ok(has_failed)
+   }
+
+   async fn record_failure(&self, task: &RebuildTask) -> Result<TaskAttempts> {
+      let Outputs::Stored(store) = &self.outputs else {
+         return Ok(TaskAttempts::default());
+      };
+      let runner = task.runner.as_deref().unwrap_or_default();
+      let lease_millis = get_attempt_lease_millis(self.ctx.settings);
+
+      record_failure(store.as_ref(), &self.folder, &task.get_name(), runner, self.ctx.clock.now(), lease_millis).await
    }
 }
 
@@ -1639,7 +1721,7 @@ pub async fn run_merge(ctx: &JobContext<'_>, mode: RebuildMode) -> Result<JobRes
 }
 
 /// Run one stored task of a transaction's job: the entry point for the workers a host's
-/// `run_rebuild_tasks` fans out to.
+/// `run_rebuild_task` gives a task to.
 pub async fn run_task(ctx: &JobContext<'_>, transaction: &PendingTransaction, task: &RebuildTask) -> Result<()> {
    RebuildJob::open(ctx, Some(transaction), true)?.run_task(task).await
 }
@@ -1672,6 +1754,7 @@ mod tests {
          stage: RebuildStage::Write,
          index: 2,
          salt: Some(1),
+         runner: None,
       };
 
       assert_eq!(task.get_name(), "write-1-000002");
@@ -1842,6 +1925,7 @@ mod tests {
                index_id: "news",
                durable: &self.durable,
                serving: &self.serving,
+               copy_tier: Some(self.serving.as_ref()),
                clock: &self.clock,
                random: &self.random,
                snapshot: Some(&self.snapshot),
@@ -1849,6 +1933,7 @@ mod tests {
                settings: &self.settings,
                schema: None,
                max_segment_units: UNITS,
+               max_segment_bytes: usize::MAX,
                rebuild_mode: mode,
                rebuild_budget_millis: budget,
                host,
@@ -1922,33 +2007,28 @@ mod tests {
             true
          }
 
-         async fn run_rebuild_tasks(&self, tasks: &[RebuildTask]) -> Option<Result<()>> {
-            // Each task runs on a thread of its own, as on a worker, which also spares
-            // this future from holding the task's.
-            let run = |task: RebuildTask| {
-               std::thread::scope(|scope| {
-                  scope
-                     .spawn(|| {
-                        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+         fn count_task_workers(&self) -> usize {
+            1
+         }
 
-                        runtime.block_on(self.builder.run_rebuild_task(task))
-                     })
-                     .join()
-                     .unwrap()
-               })
-            };
+         async fn run_rebuild_task(&self, task: &RebuildTask) -> TaskRun {
+            assert!(task.is_merge());
 
-            for task in tasks {
-               assert!(task.is_merge());
+            // The task runs on a thread of its own, as on a worker, which also spares this
+            // future from holding the task's.
+            let run = std::thread::scope(|scope| {
+               scope
+                  .spawn(|| {
+                     let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
 
-               if let Err(err) = run(task.clone()) {
-                  return Some(Err(err));
-               }
+                     runtime.block_on(self.builder.run_rebuild_task(task.clone()))
+                  })
+                  .join()
+                  .unwrap()
+            });
 
-               self.tasks.fetch_add(1, Ordering::SeqCst);
-            }
-
-            Some(Ok(()))
+            self.tasks.fetch_add(1, Ordering::SeqCst);
+            run.map_or_else(TaskRun::Unknown, |()| TaskRun::Done)
          }
       }
 

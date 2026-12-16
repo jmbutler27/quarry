@@ -19,14 +19,15 @@ use quarry::engine::{Engine, EngineOptions};
 use quarry::errors::QuarryError;
 use quarry::query::request::{Claim, SearchRequest};
 use quarry::storage::blob_store::BlobStore;
-use quarry::storage::disk_cache::{DiskCache, DiskCacheOptions, DEFAULT_MAX_OBJECT_BYTES};
+use quarry::storage::disk_cache::{DiskCache, DiskCacheOptions};
 use quarry::storage::express_store::ExpressStore;
 use quarry::storage::replica_store::{ReplicaOptions, ReplicaStore};
 use quarry::storage::s3_blob_store::S3BlobStore;
+use quarry::storage::s3_client::make_s3_client;
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
 
-use crate::{cpu_millis, failure, loaded_at, make_s3_client, millis_since, Settings};
+use crate::{cpu_millis, failure, loaded_at, millis_since, Settings};
 
 static INVOCATIONS: AtomicUsize = AtomicUsize::new(0);
 
@@ -70,14 +71,6 @@ struct Tiers {
 /// environment.
 const LOCAL_DIRECTORY: &str = "/tmp";
 
-/// Bytes per ranged read while copying a matrix.
-const REPLICA_CHUNK_BYTES: u64 = 8 * 1024 * 1024;
-
-/// The vector objects to copy, the signatures and row maps that every probe scans first.
-fn list_replica_suffixes() -> Vec<String> {
-   ["/binary.bin", "/rowmap.bin", "/i8.bin"].iter().map(|suffix| suffix.to_string()).collect()
-}
-
 pub struct QueryHost {
    settings: Settings,
    heat: Option<Arc<IndexHeat>>,
@@ -104,10 +97,17 @@ impl QueryHost {
    }
 
    async fn make_tiers(&self) -> Tiers {
-      let client = make_s3_client().await;
+      let client = make_s3_client(None).await;
       let region = client.config().region().map(|region| region.to_string()).unwrap_or_else(|| "us-east-1".to_string());
-      let store = ExpressStore::new(client.clone(), self.settings.serving_bucket.clone(), region, self.settings.max_sockets);
-      let serving: Arc<dyn BlobStore> = Arc::new(store.with_read_only_sessions(self.settings.read_only_serving));
+      let bucket = self.settings.serving_bucket.clone();
+      let serving: Arc<dyn BlobStore> = match self.settings.has_one_bucket {
+         true => Arc::new(S3BlobStore::new(client.clone(), bucket)),
+         false => {
+            let store = ExpressStore::new(client.clone(), bucket, region, self.settings.max_sockets);
+
+            Arc::new(store.with_read_only_sessions(self.settings.read_only_serving))
+         }
+      };
 
       Tiers { client, serving, replica: None, disk_cache: None }
    }
@@ -117,20 +117,15 @@ impl QueryHost {
    async fn make_shared_tiers(&self) -> Tiers {
       let tiers = self.make_tiers().await;
       let disk_cache = self.settings.disk_cache_bytes.and_then(|max_bytes| {
-         let options = DiskCacheOptions { directory: LOCAL_DIRECTORY.into(), max_bytes, max_object_bytes: DEFAULT_MAX_OBJECT_BYTES };
-
-         keep_or_log(DiskCache::new(tiers.serving.clone(), options), "disk cache")
+         keep_or_log(DiskCache::new(tiers.serving.clone(), DiskCacheOptions::new(LOCAL_DIRECTORY.into(), max_bytes)), "disk cache")
       });
       let serving = disk_cache.clone().map_or(tiers.serving.clone(), |cache| cache as Arc<dyn BlobStore>);
       let replica = self.settings.replica_bytes.and_then(|max_bytes| {
          let options = ReplicaOptions {
-            directory: LOCAL_DIRECTORY.into(),
-            max_bytes,
-            chunk_bytes: REPLICA_CHUNK_BYTES,
             streams: self.settings.replica_streams,
-            suffixes: list_replica_suffixes(),
             heat: self.heat.clone(),
             min_queries: self.settings.replica_min_queries,
+            ..ReplicaOptions::new(LOCAL_DIRECTORY.into(), max_bytes)
          };
 
          keep_or_log(ReplicaStore::new(serving.clone(), options), "local replica")
@@ -198,11 +193,16 @@ impl QueryHost {
          });
       }
 
-      Engine::new(EngineOptions {
+      Engine::new(self.get_engine_options(durable, tiers.serving.clone()))
+   }
+
+   fn get_engine_options(&self, durable: Arc<dyn BlobStore>, serving: Arc<dyn BlobStore>) -> EngineOptions {
+      EngineOptions {
          cache_bytes: self.settings.cache_bytes,
          index_heat: self.heat.clone(),
-         ..EngineOptions::new(durable, tiers.serving.clone())
-      })
+         has_one_tier: self.settings.has_one_bucket,
+         ..EngineOptions::new(durable, serving)
+      }
    }
 
    async fn get_engine(&self, mode: &str) -> Arc<Engine> {
@@ -319,4 +319,21 @@ async fn run_suggest(engine: &Engine, request: Value) -> Result<Map<String, Valu
 
 async fn run_get(engine: &Engine, get: GetEvent) -> Result<Map<String, Value>, Diagnostic> {
    to_fields(&engine.get(&get.index, &get.ids, get.epoch, get.claims).await.map_err(to_failure)?)
+}
+
+#[cfg(test)]
+mod tests {
+   use quarry::testing::memory_blob_store::MemoryBlobStore;
+
+   use super::*;
+
+   #[test]
+   fn the_engine_knows_that_one_bucket_is_both_tiers() {
+      for has_one_bucket in [false, true] {
+         let host = QueryHost::new(Settings { has_one_bucket, ..Settings::default() });
+         let store = Arc::new(MemoryBlobStore::new());
+
+         assert_eq!(host.get_engine_options(store.clone(), store).has_one_tier, has_one_bucket);
+      }
+   }
 }

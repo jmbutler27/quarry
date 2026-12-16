@@ -14,6 +14,7 @@ use std::sync::{Arc, OnceLock};
 use indexmap::IndexMap;
 use napi::bindgen_prelude::*;
 use napi_derive::napi;
+use quarry::cache::warm_objects::WarmObjects;
 use quarry::errors::QuarryError;
 use quarry::formats::permissions::Claim;
 use quarry::ids::ksuid::Ksuid;
@@ -21,6 +22,7 @@ use quarry::producer::format::Filter;
 use quarry::producer::producer::{Producer, Status as CommitStatus, Transaction as OpenTransaction};
 use quarry::query::request::SearchRequest;
 use quarry::schema::index_schema::parse_index_schema;
+use quarry::servers::warm_list::WarmIndex;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use tokio::sync::Mutex;
@@ -48,11 +50,18 @@ struct GetOptions {
    claims: Option<Vec<Claim>>,
 }
 
+/// `indexStatus`'s options.
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct IndexStatusOptions {
+   rejected_after: Option<f64>,
+}
+
 /// `warm`'s options.
 #[derive(Deserialize, Default)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct WarmOptions {
-   objects: Option<stores::WarmObjects>,
+   objects: Option<WarmObjects>,
 }
 
 /// Registers the extension that keeps each Lambda invocation open after its response
@@ -125,6 +134,31 @@ impl Quarry {
       to_json(&status_json(self.get_opened()?.producer.status(&index_id, &commit_id).await?))
    }
 
+   async fn try_index_status(&self, index_id: String, options: Option<String>) -> Settled {
+      let options: IndexStatusOptions = optional_options(options, "indexStatus's options")?;
+      let rejected_after = to_integer(options.rejected_after, "rejectedAfter")?;
+
+      to_json(&self.get_opened()?.producer.index_status(&index_id, rejected_after).await?)
+   }
+
+   async fn try_delete_index(&self, index_id: String) -> Settled {
+      to_json(&json!({ "epoch": self.get_opened()?.producer.delete_index(&index_id).await? }))
+   }
+
+   async fn try_put_warm_list(&self, list: String, indexes: String) -> Settled {
+      let indexes: Vec<WarmIndex> = from_json(&indexes, "a list of warm indexes")?;
+
+      to_json(&self.get_opened()?.producer.put_warm_list(&list, &indexes).await?)
+   }
+
+   async fn try_get_warm_list(&self, list: String) -> Settled {
+      to_json(&self.get_opened()?.producer.get_warm_list(&list).await?)
+   }
+
+   async fn try_list_servers(&self, list: String) -> Settled {
+      to_json(&self.get_opened()?.producer.list_servers(&list).await?)
+   }
+
    async fn try_set_settings(&self, index_id: String, settings: String) -> Settled {
       let settings: IndexMap<String, f64> = from_json(&settings, "a map of setting names to numbers")?;
 
@@ -154,7 +188,7 @@ impl Quarry {
 
       tokio::spawn(async move {
          if let Some(opened) = opened.get() {
-            opened.warm(&[index], objects).await;
+            opened.warm_again(&index, objects).await;
          }
       });
    }
@@ -240,6 +274,31 @@ impl Quarry {
    #[napi]
    pub async fn status(&self, index_id: String, commit_id: String) -> Result<JsOutcome> {
       settle(self.try_status(index_id, commit_id).await)
+   }
+
+   #[napi]
+   pub async fn index_status(&self, index_id: String, options: Option<String>) -> Result<JsOutcome> {
+      settle(self.try_index_status(index_id, options).await)
+   }
+
+   #[napi]
+   pub async fn delete_index(&self, index_id: String) -> Result<JsOutcome> {
+      settle(self.try_delete_index(index_id).await)
+   }
+
+   #[napi]
+   pub async fn put_warm_list(&self, list: String, indexes: String) -> Result<JsOutcome> {
+      settle(self.try_put_warm_list(list, indexes).await)
+   }
+
+   #[napi]
+   pub async fn get_warm_list(&self, list: String) -> Result<JsOutcome> {
+      settle(self.try_get_warm_list(list).await)
+   }
+
+   #[napi]
+   pub async fn list_servers(&self, list: String) -> Result<JsOutcome> {
+      settle(self.try_list_servers(list).await)
    }
 
    #[napi]

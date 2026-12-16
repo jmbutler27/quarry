@@ -30,6 +30,7 @@ in.
 | --- | --- |
 | Understand the design | [Overview](docs/overview.md), then [principles](docs/principles.md) |
 | Run Quarry on your machine | [Run modes](docs/run-modes.md) |
+| Search from a container, over HTTP | [The search server](docs/server.md) |
 | Search from an AWS Lambda function | [Quarry on AWS Lambda](docs/lambda.md) |
 | Use Quarry from Node.js | [The Node.js binding](crates/quarry-node/README.md) |
 | Define an index and write documents | [Schema](docs/schema.md) and [producers](docs/producers.md) |

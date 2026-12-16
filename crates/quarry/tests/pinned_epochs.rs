@@ -80,3 +80,46 @@ async fn a_pin_is_refused_after_the_rollback_time() {
    assert!(search(&later, Some(newest.epoch)).await.unwrap().hits.is_empty());
    assert!(search(&later, None).await.unwrap().hits.is_empty());
 }
+
+/// A mirrored log can leave out epochs, so the epoch that replaced a pinned one is the
+/// next that the log has, not the next number.
+#[tokio::test]
+async fn a_pin_is_honored_when_the_log_skips_the_next_epoch() {
+   let durable: Arc<dyn BlobStore> = Arc::new(MemoryBlobStore::new());
+   let options = || EngineOptions::new(durable.clone(), durable.clone());
+   let schema = parse_index_schema(json!({
+      "fields": { "title": { "kind": "text", "unit": "document", "variants": { "exact": { "weight": 1.0, "exact": true } } } },
+   }))
+   .unwrap();
+   let producer = Producer::new(durable.clone());
+   let builder = Engine::new(options());
+   let mut transaction = producer.begin_replace("test", Some(schema), Some(1)).await.unwrap();
+
+   transaction.upsert_value(&json!({ "id": "a", "fields": { "title": { "exact": [ "harbor" ] } } }), Some(1)).unwrap();
+   transaction.commit().await.unwrap();
+   builder.build("test").await.unwrap();
+
+   let first = search(&Engine::new(options()), None).await.unwrap().epoch;
+
+   for version in [2, 3] {
+      let mut transaction = producer.begin("test").await.unwrap();
+
+      transaction
+         .upsert_value(&json!({ "id": format!("b{version}"), "fields": { "title": { "exact": [ "harbor" ] } } }), Some(version))
+         .unwrap();
+      transaction.commit().await.unwrap();
+      builder.build("test").await.unwrap();
+   }
+
+   durable.delete(&format!("indexes/test/log/{:012}.json", first + 1)).await.unwrap();
+
+   let pinned = search(&Engine::new(options()), Some(first)).await.unwrap();
+
+   assert_eq!((pinned.epoch, pinned.hits.len()), (first, 1));
+
+   // The age limit still applies, measured from the epoch that the log has.
+   let millis = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_millis() as i64;
+   let later = Engine::new(EngineOptions { clock: Some(Arc::new(FixedClock::new(millis + 7_200_000))), ..options() });
+
+   assert!(matches!(search(&later, Some(first)).await, Err(QuarryError::NotFound(_))));
+}

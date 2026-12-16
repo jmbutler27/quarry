@@ -172,7 +172,7 @@ Every manifest records its `kind`:
 | `delta` | A batch of pending transactions | The previous segments, plus at most one new delta segment (several for a transaction over the epoch caps), with new tombstone files for touched segments | New: watermark, `recent`, `futureDated`, and `settingsThrough` updated |
 | `merge` | The previous epoch's segments | One new base with tombstoned documents removed | The previous epoch's, reused unchanged |
 | `rollback` | A copy of an earlier epoch's manifest | The earlier epoch's | New: a copy of the earlier epoch's, with `rebuildFloor` raised |
-| `advance` | A batch whose transactions changed no segments or tombstones, or a rejected replace | The previous epoch's segments and tombstones, reused | New: watermark, `recent`, `futureDated`, and `settingsThrough` updated |
+| `advance` | A batch whose transactions changed no segments or tombstones, or a rejected replace; or the [delete](producers.md#deleting-an-index) of the index, which a producer commits | The previous epoch's segments and tombstones, reused. A delete has none | New: watermark, `recent`, `futureDated`, and `settingsThrough` updated. For a delete: a copy of the previous epoch's, with `rebuildFloor` and `deletedAt` set |
 
 An `advance` epoch moves the watermark past transactions that were all stale, rejected,
 deletes of unknown documents, or settings-only (a commit record with no parts and no
@@ -547,14 +547,15 @@ One builder invocation builds one index. It can commit several epochs before it 
    3. **Choose the work.** In this order:
 
       * **A replace first in line.** If the first pending transaction is a replace, the
-        next epoch is a rebuild of that replace. In two conditions, the builder rejects
+        next epoch is a rebuild of that replace. In three conditions, the builder rejects
         the replace and does not build it (step 5). The first condition is that
         `mergeFailureLimit` or more rebuild claims that name the replace have
         [failed](#failed-claims). The second condition, in a stored-task mode, is that a
-        task of its job has `mergeFailureLimit`
-        [failed attempts](#attempts-and-rejection). While a stored-task job is
-        [in progress](#jobs-in-progress), the builder continues the job and starts no
-        merge.
+        task of its job has `mergeFailureLimit` [failed
+        attempts](#attempts-and-rejection). While a stored-task job is [in
+        progress](#jobs-in-progress), the builder continues the job and starts no merge. A
+        third condition applies to every transaction, also in the delta below: the index
+        was [deleted](producers.md#deleting-an-index) after the transaction began.
       * **A due merge.** Otherwise, if a merge trigger is true, the next epoch is a merge.
         This applies even when transactions are pending, so continuous writes cannot
         prevent merges. While the stored-task job of a merge is in progress, the builder
@@ -851,7 +852,8 @@ pass 2   statistics: over the winning upserts that survive the delete versions, 
 pass 3   pair statistics (only when the schema has a pair variant): count each pair term's
             document frequency and each pair variant's lengths, using those common words
 pass 4   write: collect winning documents in order until they reach max_segment_units
-            units (documents plus children), write them as one base segment, and repeat
+            units (documents plus children) or max_segment_bytes of memory, write them as
+            one base segment, and repeat
 ```
 
    * **Survivors stream too.** The builder reads the survivors from the source rows of
@@ -865,15 +867,22 @@ pass 4   write: collect winning documents in order until they reach max_segment_
      its own largest score. Thus the score of the same document can differ from a
      one-segment build by up to the quantization step. Ranking statistics are unified.
      Quantization is per segment, as it already is between a base and its deltas.
-   * **The bound is a host setting.** `max_segment_units` is a builder option, not an
-     index setting, because it depends on the memory of the host and not on the index. A
-     builder with more memory writes fewer, larger segments of the same index. Units are
-     only an approximation of what a write holds. The memory of a write follows the token
-     occurrences and distinct terms of the segment. Thus a corpus of long passages, or a
-     corpus with a large vocabulary, needs a lower bound than a corpus of short passages
-     on the same host. The write keeps occurrences in a few flat arrays and keeps no
-     object per term. Thus a large vocabulary costs little more than the occurrences
-     themselves.
+   * **The bound is a host setting.** `max_segment_units` and `max_segment_bytes` are
+     builder options, not index settings, because they depend on the memory of the host
+     and not on the index. A builder with more memory writes fewer, larger segments of the
+     same index.
+   * **The bound on memory.** `max_segment_bytes` is an estimate of what the documents of
+     a slice take while the builder holds them: their tokens, stored fields, vectors, and
+     the rest. A slice ends when it reaches the limit, so the limit can be passed by one
+     document, and a document larger than the limit ends its slice. Units alone do not
+     bound the memory: with 50,000 units, the slices of one index took from 1.5 to 5.4 GB.
+   * **What a write takes.** In measurements of one real index, a write took about twice
+     `max_segment_bytes`, plus 0.2 GB: 1.2 to 1.4 GB with a limit of 512 MB, 2.2 to 2.4 GB
+     with 1,024 MB, and 3.8 to 4.0 GB with 2,048 MB. Keep some more free.
+   * **What the limit leaves out.** Each write holds the word counts of the whole index,
+     however small its slice: about 150 bytes for each distinct term. That is little for
+     text, and 3 GB for 20 million random identifiers. Do not index such identifiers as
+     text.
    * **Collisions restart the write.** A term-key collision found during the write of any
      segment restarts pass 4 with the next salt, because all the segments of an epoch
      share one salt. Passes 1 to 3 do not depend on the salt.
@@ -894,7 +903,7 @@ pass 4   write: collect winning documents in order until they reach max_segment_
 ### Rebuild modes
 
 A function host limits how long one invocation runs, and a rebuild of a large index takes
-longer than that limit. Each slice of `max_segment_units` units takes about the same time
+longer than that limit. Each slice takes at most about the same time
 to write, whatever the size of the index. Thus the time of a rebuild grows with its number
 of slices, and so does the time of a merge. A replace is how a rebuild is requested. The
 builder option `rebuild_mode` selects how the rebuild of a replace, and every merge, fits
@@ -904,7 +913,7 @@ the host:
 | --- | --- | --- |
 | `single` | Every pass in one invocation, holding nothing between passes but the counts (the default) | The host has no time limit, or the index rebuilds well within one |
 | `serial` | Stored tasks, one at a time; an invocation starts tasks until `rebuild_budget_millis` has passed, then returns `inProgress`, and the next invocation continues | The host has a time limit and the rebuild can take as many invocations as it needs |
-| `parallel` | Stored tasks, every task of a stage at once, through the host's `run_rebuild_tasks` hook, a method of its `BuilderHost` (each task runs as `Engine::run_rebuild_task` on any worker); without that hook, counting tasks run a few at a time in the builder itself and write tasks one at a time, since each holds a slice in memory. The `quarry` command's `--rebuild-workers` option runs that many tasks at once | The rebuild should finish quickly, and the host can run many workers |
+| `parallel` | Stored tasks, many of a stage at once, on the host's [workers](#workers); without workers, counting tasks run a few at a time in the builder itself and write tasks one at a time, since each holds a slice in memory. The `quarry` command's `--rebuild-workers` option runs that many tasks at once | The rebuild should finish quickly, and the host can run many workers |
 
 Every mode builds the same index: the same documents in the same segments, at the same
 ordinals, scored with the same statistics. Thus a deployment can change modes between
@@ -932,7 +941,8 @@ scan        one task per 64 parts: list every operation's ID, version, kind, pos
                the survivors; a merge has no scan
 plan        once every scan is stored: pick each document's winning upsert (the version
                rule, then the delete versions), and cut slices where the running unit
-               count reaches max_segment_units, in part and operation order; for a
+               count reaches max_segment_units, or the running memory reaches
+               max_segment_bytes, in part and operation order; for a
                merge, once every statistics task is stored, cut every live document,
                in segment and ordinal order
 statistics  one task per 64 parts, and per segment's survivors: count the range's winning
@@ -999,7 +1009,9 @@ pair-words.json              the common words chosen from the summed statistics
 pairs/{nnnnnn}.json          a pairs task's counts
 counts.json                  the summed counts the write tasks use
 write/{salt}/{nnnnnn}.json   a write task's result for one slice at one salt
-attempts/{task}/{nnn}.json   one task attempt; {task} is the task's output key less .json
+attempts/{task}-{nnn}.json   one task attempt; {task} is {stage}-{salt}-{nnnnnn}, with n
+                                for no salt
+failures/{task}-{nnn}.json   written when the runner of that attempt is known to be gone
 ```
 
 `{nnnnnn}` is the number of the task within its stage, 6 zero-padded digits from `000000`.
@@ -1014,17 +1026,19 @@ with create with confirmation:
 
 | Output | Contents |
 | --- | --- |
-| Scan | One array per operation in the range, in part and operation order: `[id, version, isUpsert, part, index, units]`, with `version` as a decimal string, `part` and `index` the operation's part number and zero-based line, and `units` the upsert's document plus its children (0 for a delete). A survivor task lists its segment's survivors the same way, as upserts in ordinal order, with `part` the number of parts plus 1 plus the segment's position and `index` the survivor's segment-local ordinal, so survivors sort after every operation, segment by segment |
+| Scan | One array per operation in the range, in part and operation order: `[id, version, isUpsert, part, index, units]`, with `version` as a decimal string, `part` and `index` the operation's part number and zero-based line, and `units` the upsert's document plus its children (0 for a delete). A survivor task lists its segment's survivors the same way, as upserts in ordinal order, with `part` the number of parts plus 1 plus the segment's position and `index` the survivor's segment-local ordinal, so survivors sort after every operation, segment by segment. `bytes` has the estimated memory of the document of each operation, in the same order |
 | Plan | `documentCount`, the winning documents; `winners`, each part number's winning line indexes, ascending, empty for a merge, whose every live document wins; and `slices`, each with `ordBase` and the `[part, index]` positions `start` (first winner) and `end` (after the last), a merge's segment at position *i* standing as part *i* + 1 and its documents' ordinals as indexes |
-| Statistics, pairs | The range's corpus counts: document and child counts, each text variant's total length and non-empty units, and each term's document frequency (pair terms only, for pairs); for a merge's statistics, also `live`, each live document of the segment as `[ordinal, units]`, in ordinal order |
+| Statistics, pairs | The range's corpus counts: document and child counts, each text variant's total length and non-empty units, and each term's document frequency (pair terms only, for pairs); for a merge's statistics, also `live`, each live document of the segment as `[ordinal, units]`, in ordinal order, and `liveBytes`, their estimated memory |
 | Pair words | The common words of each pair variant, keyed by field variant, each list sorted |
 | Counts | The sum of every statistics and pairs output, in the same form |
 | Write | `{ "collision": true }` when the slice found a term-key collision at that salt; otherwise `collision` false, `entry`, the segment entry, `keys`, every object key the segment wrote, and `termKeyCollisions` |
-| Attempt | `builder`, the runner's identifier; `nonce`, random hexadecimal, as in a claim; and `limitSeconds`, the time the runner had left when it started, at most `maxMergeSeconds` |
+| Attempt | `attempt`, its number; `nonce`, random hexadecimal, as in a claim; `startedAt`; and `runner`, the random name that the coordinator gave this run of the task |
+| Failure | `runner`, as in the attempt |
 
 The plan selects winners by the version rule over every scan output, in part and index
 order. Then it drops the winners that the delete versions remove. Then it cuts slices
-where the running unit count reaches `max_segment_units`. A single-invocation rebuild puts
+where the running unit count reaches `max_segment_units`, or the running memory reaches
+`max_segment_bytes`. A single-invocation rebuild puts
 its documents in the same order, and for that reason every mode builds the same segments.
 Job outputs are internal to the builder. The implementation that started a job always
 resumes it, so the exact JSON of the outputs is not part of the index format.
@@ -1032,21 +1046,32 @@ resumes it, so the exact JSON of the outputs is not part of the index format.
 #### Attempts and rejection
 
 Before a runner starts a task, it creates the next attempt marker of the task, as a
-builder creates a claim. The runner lists `attempts/{task}/`:
+builder creates a claim. The runner lists the markers of the task, and their failures:
 
    * If there is no marker, the runner creates `000`.
-   * If the newest marker is younger than its lease, the runner leaves the task to the
-     runner that holds it.
+   * If a marker is younger than its lease and has no failure, the runner leaves the task
+     to the runner that holds it.
    * In all other conditions, the runner creates the next number.
    * A marker that a different runner created first means that the other runner holds the
      task.
 
-The lease of an attempt is its `limitSeconds` plus 300 seconds, so the lease lasts longer
+The lease of an attempt is `maxMergeSeconds` plus 300 seconds, so the lease lasts longer
 than every runner that obeys its own deadline.
 
-An attempt has **failed** when its lease has passed and the task still has no output. When
-any task of a job has `mergeFailureLimit` failed attempts, the job is rejected. The next
-builder that takes the job claims epoch N + 1, writes a quarantine report with reason
+An attempt has **failed** when its lease has passed and the task still has no output, or
+when its failure is written. The coordinator writes the failure when a worker tells that
+it failed, or when the host tells that the worker died. It finds the marker by the name of
+the run. A worker that died before it wrote a marker gets one from the coordinator, so
+that the attempt counts. A worker of version 0.6.0 writes no name, so its lease decides.
+Without an answer, as after a lost connection, the worker can still be at work, so the
+coordinator writes nothing, and the lease decides.
+
+The first retry of a task starts at once. After two failures, the next one waits 5 minutes
+after the last written failure. Otherwise a short fault of storage could use up
+`mergeFailureLimit` in seconds and reject a transaction that is good.
+
+When any task of a job has `mergeFailureLimit` failed attempts, the job is rejected. The
+next builder that takes the job claims epoch N + 1, writes a quarantine report with reason
 `build failure`, and commits an `advance` epoch that records the transaction in `recent`.
 The same is done for a replace whose rebuild claims fail (step 3) and for a transaction
 over the caps whose attempts fail (step 5).
@@ -1075,6 +1100,21 @@ exception is a replace that is first in line, because its rebuild replaces every
 anyway. The builder continues the job, or exits when its host cannot run the tasks of the
 job.
 
+#### Workers
+
+A host can have workers: other processes or functions that each run one task through
+`Engine::run_rebuild_task`. Its `BuilderHost` tells how many can run at once for this
+build (`count_task_workers`), and runs one task on one of them (`run_rebuild_task`). The
+builder keeps that many busy, and starts the next task when one ends.
+
+   * **A task that fails stops no other.** The builder records the
+     [failure](#attempts-and-rejection) and tries the task again.
+   * **The host can stop the stage.** Before each task, the builder asks whether the time
+     that is left covers one more (`check_task_time`). When it does not, the builder
+     starts no more, waits for those that run, and stops. The next invocation goes on from
+     there.
+   * **A host that waits for a free worker** reports no failure for that.
+
 #### Resuming across invocations
 
 A coordinator is the invocation that drives a job. A coordinator keeps nothing between
@@ -1092,11 +1132,9 @@ attempt within its lease:
 
    * **`serial`** runs them one at a time, in task order. It starts tasks until
      `rebuild_budget_millis` has passed since the invocation began.
-   * **`parallel`** gives all of them to the `run_rebuild_tasks` hook of the host. The
-     hook runs each task as `Engine::run_rebuild_task` on any worker. The hook returns
-     when each task has stored its output or failed, or when the budget of the coordinator
-     has passed. The coordinator then lists the stage again. Without the hook, the
-     coordinator itself runs counting tasks a few at a time and write tasks one at a time.
+   * **`parallel`** runs them on the [workers](#workers) of the host, and then lists the
+     stage again. Without workers, the coordinator itself runs counting tasks a few at a
+     time and write tasks one at a time.
 
 In both modes, the invocation stops and returns the build record outcome `inProgress` when
 the budget passes with tasks left, or when a different runner holds every remaining task.
@@ -1117,7 +1155,8 @@ starts a new job on the newest epoch.
 
 #### Options
 
-`rebuild_mode`, `rebuild_budget_millis`, and `max_segment_units` are builder options. The
+`rebuild_mode`, `rebuild_budget_millis`, `max_segment_units`, and `max_segment_bytes` are
+builder options. The
 host sets them. They are not index settings:
 
 | Option | Default | Meaning |
@@ -1125,6 +1164,7 @@ host sets them. They are not index settings:
 | `rebuild_mode` | `single` | How a rebuild fits the host (the table above) |
 | `rebuild_budget_millis` | The host's remaining time when the invocation starts, minus 300,000; unlimited on a host with no time limit | How long a coordinator keeps starting tasks. The reserve covers the longest task, a slice's write, so the invocation ends within its host's limit |
 | `max_segment_units` | 500,000 | The units (documents plus children) a write holds before it cuts a segment ([bounded memory](#bounded-memory)) |
+| `max_segment_bytes` | None | The estimated memory of the documents that a write holds before it cuts a segment ([bounded memory](#bounded-memory)). A job that an earlier version began is cut by units only |
 
 ## Merging
 
