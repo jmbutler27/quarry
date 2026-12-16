@@ -3,6 +3,60 @@
 All notable changes to this project will be documented in this file.
 See [our coding standards][commit-messages] for commit guidelines.
 
+## [0.7.0](https://github.com/silvermine/quarry/compare/v0.6.0...v0.7.0) (2026-12-16)
+
+
+### ⚠ BREAKING CHANGES
+
+* `BuilderHost` of the Rust crate has `count_task_workers`, and `run_rebuild_task` for one
+  task, in place of `run_rebuild_tasks` for a whole stage.
+* `ReplicaStore::reseed` of the Rust crate takes the IDs of the indexes, and not the
+  prefixes of their keys.
+
+### Features
+
+* add an opt-in trace of each read ([e87199b](https://github.com/silvermine/quarry/commit/e87199bd33674336d93ebde6e9844be833b1d01a))
+* add an option for builds and collections over one tier ([780853e](https://github.com/silvermine/quarry/commit/780853ef528cbf1928bad86e1e652fb47517f054))
+* add an option for reads of local copies in flight ([7ea24d4](https://github.com/silvermine/quarry/commit/7ea24d4c2e90678c3cec3ff78b6f5f302b9ef7ed))
+* add quarry-server, which answers searches over HTTP ([fca8a98](https://github.com/silvermine/quarry/commit/fca8a98627716e237e53a47445b8913ecfc7770a))
+* announce deletions, so that gc and a mirror cannot miss each other ([df85cc3](https://github.com/silvermine/quarry/commit/df85cc3526d3af5e1d5052b58b149d1c970561df))
+* bound the slices of a rebuild by memory, and not only by units ([0fe7ecf](https://github.com/silvermine/quarry/commit/0fe7ecf2ca4930447e70fad3ad22b242a055ef82))
+* compress large responses of quarry-server ([1399450](https://github.com/silvermine/quarry/commit/1399450f43538cbd0c5b78602e33d0e8bde25436))
+* copy an object between buckets without reading it ([82ab2ea](https://github.com/silvermine/quarry/commit/82ab2eabae243475b871ce6da10d5068074ae5cc))
+* delete an index with an epoch that no build can undo ([4a95038](https://github.com/silvermine/quarry/commit/4a95038f3c2eb5cf525730fc8d9112aa4f55263a))
+* keep searches on the local epoch until the next one is local ([ab7caf1](https://github.com/silvermine/quarry/commit/ab7caf1120d4849e391c553419376a4404d6159c))
+* keep whole indexes in a replica, evicting the least recent ([e271aca](https://github.com/silvermine/quarry/commit/e271aca8a48af15745944536901d76a43a7fa924))
+* let a list in the bucket tell servers which indexes to hold ([12170da](https://github.com/silvermine/quarry/commit/12170da7d6b59fade2009a855c0980a8b4ad873a))
+* let each search server tell which epochs are on its disk ([b8bf718](https://github.com/silvermine/quarry/commit/b8bf7181cb6b6d54e4a69d3f6cba80a202452c95))
+* limit a build's workers, and retry a task whose worker died ([6b90c9d](https://github.com/silvermine/quarry/commit/6b90c9d565e5a359ca4a4185c1691afe8f3e2288))
+* mirror the newest epoch of an index to another store ([9dced06](https://github.com/silvermine/quarry/commit/9dced06a5dca079c13d49b4a3b2e9ad2f9281230))
+* report the memory cache's use, and count only real indexes ([f2f095a](https://github.com/silvermine/quarry/commit/f2f095aa6bde76d8c99fff2172bde737fcbf1358))
+* run builds from a queue, with no workflow around them ([b2906e4](https://github.com/silvermine/quarry/commit/b2906e4300687f3c3e7c4ae3def8929d8abcb714))
+* run the mirror from the command and from a Lambda function ([4800351](https://github.com/silvermine/quarry/commit/480035108bc98d46605e6c5548d609f4a342eb50))
+* ship the binding and the Lambda hosts for Linux arm64 too ([b3e06f4](https://github.com/silvermine/quarry/commit/b3e06f402769a72253b5f7a2082e3bfe3b795f5d))
+* tell where an index stands, with the transactions it rejected ([bcb508f](https://github.com/silvermine/quarry/commit/bcb508ff0028d9398dc4c5b81fbbb231b97210bb))
+
+
+### Bug Fixes
+
+* count the disk cache's files by the disk they take ([b5afb8f](https://github.com/silvermine/quarry/commit/b5afb8f1b142084a9d67228cffc950154f7da66e))
+* fail a range past the end of an object, also from a local copy ([809897b](https://github.com/silvermine/quarry/commit/809897b988b8198e426658093ed95cd9bf9086d2))
+* honor a pinned epoch when the log skips the one after it ([dfe2118](https://github.com/silvermine/quarry/commit/dfe2118f5b23c0d2f9a6eaf784351db8ce74cb21))
+* keep an index released while its objects are still being listed ([08fb1c1](https://github.com/silvermine/quarry/commit/08fb1c1c92cfa5ef47356d99f1710206e12a3e05))
+* leave nothing in the memory cache of a load that was dropped ([3336f79](https://github.com/silvermine/quarry/commit/3336f79bf821a61c5c2fbcb78fc99ed5af22ee10))
+* wait for one listing of a log when storage does not answer ([732ee4f](https://github.com/silvermine/quarry/commit/732ee4f3d08b6efd3611539e56c709a6c0e0b552))
+* write one read of the disk cache at a time ([862eec3](https://github.com/silvermine/quarry/commit/862eec3d52fe9efe38f32b7cea1207848313cb3f))
+
+
+### Performance Improvements
+
+* bound the manifests an engine keeps in memory ([a8b098f](https://github.com/silvermine/quarry/commit/a8b098f4fe87cb302568ac68f8d0ecc2f0d16551))
+* flush a replica's copies, so that first searches do not wait ([93a9958](https://github.com/silvermine/quarry/commit/93a995899370722e6b607bfc302841ecf0399d8d))
+* keep replica copies open instead of opening a file per read ([cc315f8](https://github.com/silvermine/quarry/commit/cc315f844a5a5223158ae7b912911d96d02cab99))
+* leave covered segments' dictionaries out of warm copies ([dbbdeee](https://github.com/silvermine/quarry/commit/dbbdeeee440fe139c12edb755ee1f5255ac513ef))
+* read the start list into memory before the server is ready ([a7f71b9](https://github.com/silvermine/quarry/commit/a7f71b983bf2b9c6b9a3e6c4833d5c0643602cef))
+
+
 ## [0.6.0](https://github.com/silvermine/quarry/compare/v0.5.0...v0.6.0) (2026-12-12)
 
 
