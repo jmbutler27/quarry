@@ -1,7 +1,7 @@
 {
    "name": "@silvermine/quarry-standards",
    "private": true,
-   "version": "0.6.0",
+   "version": "0.7.0",
    "description": "The release version and tools, and the documentation and commit-message standards, of the Quarry repository; the engine itself is a Cargo workspace.",
    "scripts": {
       "check-node-version": "check-node-version --npm 11.11.0 --print",
